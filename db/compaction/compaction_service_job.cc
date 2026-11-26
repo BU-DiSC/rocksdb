@@ -27,6 +27,12 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   assert(db_options_.compaction_service);
 
   const Compaction* compaction = sub_compact->compaction;
+  // The remote protocol does not carry tombstone times or per-delete
+  // thresholds. Preserve them by running these compactions locally.
+  if (compaction->mutable_cf_options()->delete_persistence_threshold != 0) {
+    return CompactionServiceJobStatus::kUseLocal;
+  }
+
   CompactionServiceInput compaction_input;
   compaction_input.output_level = compaction->output_level();
   compaction_input.db_id = db_id_;
@@ -35,6 +41,9 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
       *(compact_->compaction->inputs());
   for (const auto& files_per_level : inputs) {
     for (const auto& file : files_per_level.files) {
+      if (!file->tombstone_dpts.Empty()) {
+        return CompactionServiceJobStatus::kUseLocal;
+      }
       compaction_input.input_files.emplace_back(
           MakeTableFileName(file->fd.GetNumber()));
     }

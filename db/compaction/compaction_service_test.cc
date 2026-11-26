@@ -353,6 +353,33 @@ TEST_F(CompactionServiceTest, BasicCompactions) {
   Close();
 }
 
+TEST_F(CompactionServiceTest, CompactsDptFilesLocally) {
+  for (bool per_delete : {false, true}) {
+    SCOPED_TRACE(per_delete);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.delete_persistence_threshold = per_delete ? 0 : 3600;
+    ReopenWithCompactionService(&options);
+
+    GenerateTestData();
+    WriteBatch batch;
+    if (per_delete) {
+      ASSERT_OK(batch.PutDeletePersistenceThreshold(3600));
+    }
+    ASSERT_OK(batch.Delete(Key(25)));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Flush());
+    const std::string start_key = Key(15);
+    const std::string end_key = Key(45);
+    const Slice start(start_key), end(end_key);
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), &start, &end));
+
+    ASSERT_EQ(GetCompactionService()->GetCompactionNum(), 0);
+    ASSERT_GT(GetPrimaryStatistics()->getTickerCount(COMPACT_WRITE_BYTES), 0);
+    ASSERT_EQ("NOT_FOUND", Get(Key(25)));
+  }
+}
+
 TEST_F(CompactionServiceTest, ManualCompaction) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;

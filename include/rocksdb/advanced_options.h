@@ -795,14 +795,18 @@ struct AdvancedColumnFamilyOptions {
   uint64_t periodic_compaction_seconds = 0xfffffffffffffffe;
 
   // Delete persistence threshold (D_th) in seconds, after FADE in Lethe
-  // (Sarkar et al., SIGMOD 2020). When non-zero, every point or range
-  // tombstone flushed to this column family is compacted down to the last
-  // non-empty level within roughly this many seconds of being written, so
-  // the data it deletes is physically removed within the threshold.
+  // (Sarkar et al., SIGMOD 2020). When non-zero, the compaction that takes
+  // every point or range tombstone flushed to this column family into the
+  // last non-empty level starts within this many seconds of the tombstone
+  // being written, so the data it deletes is physically removed once that
+  // compaction finishes.
   //
-  // Each tree level gets an exponentially growing share of the threshold
-  // (d_0 = D_th * (T - 1) / (T^L - 1), d_i = T * d_{i-1}, with T =
-  // max_bytes_for_level_multiplier and L the number of non-empty levels).
+  // A tombstone is dropped once it is compacted into the last level, so the
+  // levels above it split the threshold, with exponentially growing shares
+  // (d_0 = B * (T - 1) / (T^L - 1), d_i = T * d_{i-1}, with T =
+  // max_bytes_for_level_multiplier and L the number of non-empty levels
+  // above the last). B is D_th minus a slack of one FADE trigger period plus
+  // a second, where the period is D_th / 100 seconds, clamped to [1, 60].
   // Files whose oldest tombstone has outlived the cumulative share of their
   // level are compacted to the next level with
   // CompactionReason::kDeletePersistence before other compactions.

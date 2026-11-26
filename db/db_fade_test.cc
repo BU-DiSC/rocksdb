@@ -61,23 +61,37 @@ TEST(FadeExpiryTest, ColumnFamilyThreshold) {
   // Unknown or absent tombstone time, or FADE off, never expires.
   ASSERT_EQ(FadeExpiryTime(0, 100, none, 0.5L), kFadeNoExpiry);
   ASSERT_EQ(FadeExpiryTime(1000, 0, none, 0.5L), kFadeNoExpiry);
-  ASSERT_EQ(FadeExpiryTime(1000, 100, none, 0.5L), 1050u);
-  ASSERT_EQ(FadeExpiryTime(1000, 100, none, 1.0L), 1100u);
+  // The levels split 100 minus a slack of 2 seconds.
+  ASSERT_EQ(FadeExpiryTime(1000, 100, none, 0.5L), 1049u);
+  ASSERT_EQ(FadeExpiryTime(1000, 100, none, 1.0L), 1098u);
 }
 
 TEST(FadeExpiryTest, EarliestOfAllThresholds) {
   TombstoneDptMap dpts;
-  dpts.Add(TombstoneDpt{1, 1, 40, 1020});  // 1040 at 0.5
-  dpts.Add(TombstoneDpt{5, 5, 10, 1050});  // 1055 at 0.5
-  // The column family deadline (1050 at 0.5) is later than one entry's.
-  ASSERT_EQ(FadeExpiryTime(1000, 100, dpts, 0.5L), 1040u);
+  // Budgets (FadeBudget) are 38 and 8.
+  dpts.Add(TombstoneDpt{1, 1, 40, 1020});  // 1039 at 0.5
+  dpts.Add(TombstoneDpt{5, 5, 10, 1050});  // 1054 at 0.5
+  // The column family deadline (1049 at 0.5) is later than one entry's.
+  ASSERT_EQ(FadeExpiryTime(1000, 100, dpts, 0.5L), 1039u);
   // Entries alone, with FADE off for the column family.
-  ASSERT_EQ(FadeExpiryTime(0, 0, dpts, 0.5L), 1040u);
-  ASSERT_EQ(FadeExpiryTime(0, 0, dpts, 1.0L), 1060u);
+  ASSERT_EQ(FadeExpiryTime(0, 0, dpts, 0.5L), 1039u);
+  ASSERT_EQ(FadeExpiryTime(0, 0, dpts, 1.0L), 1058u);
   // Saturates instead of wrapping.
   TombstoneDptMap huge;
   huge.Add(TombstoneDpt{1, 1, kFadeNoExpiry, 1000});
   ASSERT_EQ(FadeExpiryTime(0, 0, huge, 1.0L), kFadeNoExpiry);
+}
+
+TEST(FadeBudgetTest, HoldsBackOneTriggerPeriodAndASecond) {
+  ASSERT_EQ(FadeTriggerPeriod(5), 1u);
+  ASSERT_EQ(FadeTriggerPeriod(1000), 10u);
+  ASSERT_EQ(FadeTriggerPeriod(100000), kFadeMaxTriggerPeriodSeconds);
+  ASSERT_EQ(FadeBudget(5), 3u);
+  ASSERT_EQ(FadeBudget(1000), 989u);
+  ASSERT_EQ(FadeBudget(100000), 99939u);
+  // Thresholds no longer than the slack expire at once.
+  ASSERT_EQ(FadeBudget(2), 0u);
+  ASSERT_EQ(FadeBudget(1), 0u);
 }
 
 TEST(FadeLevelFractionsTest, MatchesDeadlines) {
@@ -368,7 +382,7 @@ TEST_F(DBFadeTest, FlushRecordsOldestTombstoneTime) {
   ASSERT_OK(Delete("b"));
   Sleep(2 * kCadence);
   ASSERT_OK(Delete("c"));
-  // Flush before the L0 deadline (90s) so that FADE does not flush first.
+  // Flush well before the L0 deadline so that FADE does not flush first.
   Sleep(2 * kCadence);
   ASSERT_OK(Flush());
 
@@ -433,7 +447,7 @@ TEST_F(DBFadeTest, PicksExpiredL0File) {
   Options options = FadeOptions();
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 10;
-  // Four tree levels with T = 2: deadlines {66, 200, 466, 1000}.
+  // With T = 2, L0, L1 and L2 split the budget: deadlines {141, 423, 989}.
   options.max_bytes_for_level_multiplier = 2;
   auto listener = std::make_shared<CompactionReasonListener>();
   options.listeners.push_back(listener);
@@ -447,7 +461,7 @@ TEST_F(DBFadeTest, PicksExpiredL0File) {
   Sleep(10 * kCadence);
   ASSERT_OK(Delete("b"));
   ASSERT_OK(Flush());
-  Sleep(100);
+  Sleep(150);
 
   // A new version recomputes the expired files.
   ASSERT_OK(Put("q", "v"));
@@ -457,6 +471,50 @@ TEST_F(DBFadeTest, PicksExpiredL0File) {
   ASSERT_EQ(listener->Count(CompactionReason::kDeletePersistence), 1);
   // The tombstone moved to L1, where its deadline has not passed yet.
   ASSERT_EQ("1,1,0,1", FilesPerLevel());
+}
+
+TEST_F(DBFadeTest, LastLevelGetsNoShareOfThreshold) {
+  Options options = FadeOptions();
+  options.disable_auto_compactions = false;
+  options.level0_file_num_compaction_trigger = 10;
+  // A tombstone is dropped once it is compacted into the last level, so only
+  // L0, L1 and L2 split the budget (FadeBudget). With T = 2 the deadlines are
+  // {141, 423, 989}.
+  options.max_bytes_for_level_multiplier = 2;
+  auto listener = std::make_shared<CompactionReasonListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Put("b", "v"));
+  ASSERT_OK(Put("z", "v"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(3);
+
+  Sleep(10 * kCadence);
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+
+  // Past 466, the L2 deadline if L3 also had a share, but before 989.
+  Sleep(600);
+  // A new version recomputes the expired files.
+  ASSERT_OK(Put("q", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(listener->Count(CompactionReason::kDeletePersistence), 0);
+  ASSERT_EQ(Files()[2].size(), 1u);
+
+  Sleep(500);
+  ASSERT_OK(Put("r", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_GE(listener->Count(CompactionReason::kDeletePersistence), 1);
+  ASSERT_TRUE(Files()[2].empty());
+  // The tombstone and the value it deletes were dropped in the last level.
+  ASSERT_EQ(Files()[3].size(), 1u);
+  ASSERT_EQ(Files()[3][0].num_deletions, 0u);
+  ASSERT_EQ("NOT_FOUND", Get("b"));
 }
 
 TEST_F(DBFadeTest, TombstonesReachLastLevelWithoutWrites) {

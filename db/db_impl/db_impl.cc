@@ -1005,20 +1005,15 @@ Status DBImpl::RegisterFadeTrigger() {
   }
   const bool explicit_dpt = ExplicitDptSeen();
 
-  // FADE: tombstones expire with time, not writes, so recheck periodically.
-  // For a column family threshold, the mapping dates writes to within one
-  // recording cadence, so checking more often gains nothing; the period is
-  // capped so that large thresholds still react within a minute. Tombstones
-  // with their own thresholds carry exact write times and may have short
-  // thresholds, so check every second.
+  // FADE: tombstones expire with time, not writes, so recheck periodically
+  // (see FadeTriggerPeriod). Tombstones with their own thresholds carry exact
+  // write times and may have short thresholds, so check every second.
   Status s;
   uint64_t period = 0;
   if (explicit_dpt) {
     period = 1;
   } else if (min_dpt != std::numeric_limits<uint64_t>::max()) {
-    constexpr uint64_t kMaxTriggerPeriodSeconds = 60;
-    period = std::clamp<uint64_t>(min_dpt / kMaxSeqnoTimePairsPerCF, 1,
-                                  kMaxTriggerPeriodSeconds);
+    period = FadeTriggerPeriod(min_dpt);
   }
   if (period == 0) {
     s = periodic_task_scheduler_.Unregister(

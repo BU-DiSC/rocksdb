@@ -495,9 +495,10 @@ TEST_F(VersionStorageInfoTest, DrainUnnecessaryLevel) {
 TEST_F(VersionStorageInfoTest, FilesWithExpiredTombstones) {
   ioptions_.level_compaction_dynamic_level_bytes = false;
   mutable_cf_options_.max_bytes_for_level_multiplier = 10;
-  // Four tree levels (L0 to L3), so the cumulative deadlines are
-  // {10, 110, 1110, 11110}.
-  mutable_cf_options_.delete_persistence_threshold = 11110;
+  // Four tree levels (L0 to L3). The last level gets no share, so L0 to L2
+  // split the budget of 1098 (FadeBudget) and the cumulative deadlines are
+  // {9, 108, 1098}.
+  mutable_cf_options_.delete_persistence_threshold = 1110;
 
   int64_t now = 0;
   ASSERT_OK(ioptions_.clock->GetCurrentTime(&now));
@@ -550,8 +551,8 @@ TEST_F(VersionStorageInfoTest, FilesWithExpiredTombstones) {
 }
 
 TEST_F(VersionStorageInfoTest, FilesWithExpiredTombstonesOnlyL0) {
-  // With data only in L0, the base level is the (empty) last tree level, so
-  // L0 gets the first of two deadlines: {1, 11}.
+  // With data only in L0, the base level is the (empty) last tree level. It
+  // gets no share, so L0 gets the whole budget of 9 (FadeBudget).
   ioptions_.level_compaction_dynamic_level_bytes = false;
   mutable_cf_options_.max_bytes_for_level_multiplier = 10;
   mutable_cf_options_.delete_persistence_threshold = 11;
@@ -559,9 +560,13 @@ TEST_F(VersionStorageInfoTest, FilesWithExpiredTombstonesOnlyL0) {
   int64_t now = 0;
   ASSERT_OK(ioptions_.clock->GetCurrentTime(&now));
   Add(0, 1U, "1", "2", 1U);
-  vstorage_.LevelFiles(0)[0]->oldest_tombstone_time =
-      static_cast<uint64_t>(now) - 5;
+  FileMetaData* f = vstorage_.LevelFiles(0)[0];
+  f->oldest_tombstone_time = static_cast<uint64_t>(now) - 5;
   UpdateVersionStorageInfo();
+  vstorage_.ComputeCompactionScore(ioptions_, mutable_cf_options_);
+  ASSERT_TRUE(vstorage_.FilesWithExpiredTombstones().empty());
+
+  f->oldest_tombstone_time = static_cast<uint64_t>(now) - 12;
   vstorage_.ComputeCompactionScore(ioptions_, mutable_cf_options_);
   ASSERT_EQ(vstorage_.FilesWithExpiredTombstones().size(), 1U);
 }

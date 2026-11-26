@@ -3699,7 +3699,10 @@ std::vector<long double> VersionStorageInfo::FadeFractions(
       break;
     }
   }
-  const int num_tree_levels = 1 + *last_level - base_level_ + 1;
+  // A tombstone is dropped once it is compacted into the last tree level, so
+  // only L0 and the base level through the level above the last split the
+  // threshold (Lethe section 4.1.2).
+  const int num_tree_levels = 1 + *last_level - base_level_;
   return FadeLevelFractions(mutable_cf_options.max_bytes_for_level_multiplier,
                             num_tree_levels);
 }
@@ -3732,7 +3735,10 @@ void VersionStorageInfo::ComputeFilesWithExpiredTombstones(
   for (int level = 0; level < last_level; level++) {
     // Levels between L0 and the base level are normally empty; treat any
     // leftover files there like the base level.
-    const int tree_level = level == 0 ? 0 : std::max(1, level - base_level_ + 1);
+    const int tree_level =
+        level == 0 ? 0
+                   : std::min(std::max(1, level - base_level_ + 1),
+                              static_cast<int>(fractions.size()) - 1);
     for (FileMetaData* f : files_[level]) {
       if (f->being_compacted) {
         continue;

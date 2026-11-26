@@ -216,9 +216,11 @@ class VersionStorageInfo {
                               const uint64_t ttl);
 
   // FADE cumulative fractions of a threshold (FadeLevelFractions) for each
-  // tree level: L0 first, then the base level through the last non-empty
-  // level. Empty when the compaction style has no FADE. Sets *last_level to
-  // the LSM level of the last tree level.
+  // tree level that a tombstone must leave: L0 first, then the base level
+  // through the level above the last non-empty level. The last tree level gets
+  // no share, since a tombstone compacted into it is dropped. Empty when the
+  // compaction style has no FADE. Sets *last_level to the LSM level of the
+  // last tree level.
   std::vector<long double> FadeFractions(
       const MutableCFOptions& mutable_cf_options, int* last_level) const;
 

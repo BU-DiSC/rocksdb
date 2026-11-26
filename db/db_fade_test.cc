@@ -11,6 +11,7 @@
 #include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "port/stack_trace.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/testharness.h"
@@ -1054,6 +1055,36 @@ TEST_F(DBFadePerDeleteTest, OldWalIsReleased) {
   ASSERT_EQ(listener_->Count(FlushReason::kDeletePersistence), 2);
   ASSERT_EQ("v", Get(1, "q"));
   ASSERT_EQ("NOT_FOUND", Get("k"));
+}
+
+TEST_F(DBFadePerDeleteTest, IngestedRangeTombstoneReleasesOldWal) {
+  Options options = PerDeleteOptions();
+  options.delete_persistence_threshold = 100;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"quiet"}, options);
+
+  ASSERT_OK(Put(1, "q", "v"));
+  ASSERT_OK(Put("k", "v"));
+  std::unique_ptr<WalFile> old_wal;
+  ASSERT_OK(db_->GetCurrentWalFile(&old_wal));
+  ASSERT_OK(Flush());
+
+  const std::string file = dbname_ + "/range_tombstone.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.DeleteRange("k", "l"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+  ASSERT_EQ("NOT_FOUND", Get("k"));
+
+  SleepSeconds(100 + 4 * kStep);
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+  VectorWalPtr wals;
+  ASSERT_OK(db_->GetSortedWalFiles(wals));
+  for (const auto& wal : wals) {
+    ASSERT_GT(wal->LogNumber(), old_wal->LogNumber());
+  }
+  ASSERT_EQ("v", Get(1, "q"));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

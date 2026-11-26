@@ -1157,7 +1157,8 @@ void DBImpl::SelectColumnFamiliesPinningOldWal(
     return;
   }
   if (create_time != 0) {
-    SequenceNumber newest_tombstone = newest_switched_tombstone_seqno_;
+    SequenceNumber newest_tombstone =
+        newest_immutable_or_ingested_tombstone_seqno_;
     for (auto cfd : *versions_->GetColumnFamilySet()) {
       if (!cfd->IsDropped() && cfd->initialized()) {
         newest_tombstone =
@@ -6335,6 +6336,16 @@ Status DBImpl::IngestExternalFiles(
         auto* cfd =
             static_cast<ColumnFamilyHandleImpl*>(args[i].column_family)->cfd();
         if (!cfd->IsDropped()) {
+          // An ingested tombstone can cover a value still held in an old WAL.
+          // Record it only after the ingestion edit is successfully installed.
+          for (const auto& file : ingestion_jobs[i].files_to_ingest()) {
+            if (file.table_properties.num_deletions != 0 ||
+                file.table_properties.num_range_deletions != 0) {
+              newest_immutable_or_ingested_tombstone_seqno_ =
+                  std::max(newest_immutable_or_ingested_tombstone_seqno_,
+                           file.assigned_seqno);
+            }
+          }
           InstallSuperVersionAndScheduleWork(cfd, &sv_ctxs[i],
                                              *cfd->GetLatestMutableCFOptions());
 #ifndef NDEBUG

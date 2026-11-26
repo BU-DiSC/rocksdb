@@ -2439,8 +2439,9 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
   }
 
   cfd->mem()->SetNextLogNumber(logfile_number_);
-  newest_switched_tombstone_seqno_ = std::max(
-      cfd->mem()->NewestTombstoneSeqno(), newest_switched_tombstone_seqno_);
+  newest_immutable_or_ingested_tombstone_seqno_ = std::max(
+      cfd->mem()->NewestTombstoneSeqno(),
+      newest_immutable_or_ingested_tombstone_seqno_);
   assert(new_mem != nullptr);
   cfd->imm()->Add(cfd->mem(), &context->memtables_to_free_);
   new_mem->Ref();

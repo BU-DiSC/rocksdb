@@ -2632,9 +2632,9 @@ class DBImpl : public DB {
   // The earliest write time noted by NoteTombstoneWriteTime since the current
   // WAL was created, or kNoExplicitDpt if none.
   std::atomic<uint64_t> oldest_wal_tombstone_write_time_{kNoExplicitDpt};
-  // Sequence number of the newest tombstone in a memtable that is no longer
-  // mutable, 0 if none. Guarded by mutex_.
-  SequenceNumber newest_switched_tombstone_seqno_ = 0;
+  // Newest tombstone sequence number among ingested files and memtables
+  // that have stopped accepting writes, or 0 if none. Guarded by mutex_.
+  SequenceNumber newest_immutable_or_ingested_tombstone_seqno_ = 0;
   // Whether the FADE trigger runs every second.
   std::atomic<bool> fade_trigger_every_second_{false};
 

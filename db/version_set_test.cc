@@ -534,8 +534,9 @@ TEST_F(VersionStorageInfoTest, FilesWithExpiredTombstones) {
   for (const auto& [level, f] : vstorage_.FilesWithExpiredTombstones()) {
     picked.emplace_back(level, f->fd.GetNumber());
   }
+  // Deepest level first, then most deletions, then earliest expiry.
   ASSERT_EQ(picked, (std::vector<std::pair<int, uint64_t>>{
-                        {0, 2}, {1, 6}, {1, 5}, {1, 4}, {2, 7}}));
+                        {2, 7}, {1, 6}, {1, 5}, {1, 4}, {0, 2}}));
 
   // Files being compacted are skipped.
   for (FileMetaData* f : vstorage_.LevelFiles(1)) {

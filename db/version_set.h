@@ -513,8 +513,8 @@ class VersionStorageInfo {
 
   // REQUIRES: ComputeCompactionScore has been called
   // REQUIRES: DB mutex held during access
-  // Used by Leveled Compaction. Sorted by level, then most deletions, then
-  // earliest expiry.
+  // Used by Leveled Compaction. Sorted deepest level first, then most
+  // deletions, then earliest expiry.
   const autovector<std::pair<int, FileMetaData*>>& FilesWithExpiredTombstones()
       const {
     assert(finalized_);

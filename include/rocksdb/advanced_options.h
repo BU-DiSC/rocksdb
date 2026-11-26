@@ -809,7 +809,13 @@ struct AdvancedColumnFamilyOptions {
   // a second, where the period is D_th / 100 seconds, clamped to [1, 60].
   // Files whose oldest tombstone has outlived the cumulative share of their
   // level are compacted to the next level with
-  // CompactionReason::kDeletePersistence before other compactions.
+  // CompactionReason::kDeletePersistence before other compactions, deepest
+  // level first. Once L0 reaches level0_slowdown_writes_trigger, size-based
+  // compactions go first, so writes are not stalled behind them.
+  //
+  // The threshold holds only while compactions keep up. When they fall
+  // behind, deeper levels drain first, and tombstones in shallower levels can
+  // outlive the threshold.
   //
   // Tombstone write times come from the seqno-to-time mapping, which is
   // recorded automatically while this option is set. Tombstones written

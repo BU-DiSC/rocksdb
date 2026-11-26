@@ -249,11 +249,20 @@ void LevelCompactionBuilder::SetupInitialFiles() {
   // FADE: expired tombstones take priority over level saturation, so that
   // deletes persist within delete_persistence_threshold. The list never
   // includes the last non-empty level, so the next level always exists.
+  // Expired files are picked deepest level first, so while deeper levels
+  // keep expiring, L0 could wait behind them until writes stall. Once L0
+  // reaches the slowdown trigger, size-based picks go first.
   parent_index_ = base_index_ = -1;
-  PickFileWithExpiredTombstones();
-  if (!start_level_inputs_.empty()) {
-    compaction_reason_ = CompactionReason::kDeletePersistence;
-    return;
+  const int l0_files = vstorage_->NumLevelFiles(0);
+  const bool l0_slowing_writes =
+      l0_files > 0 &&
+      l0_files >= mutable_cf_options_.level0_slowdown_writes_trigger;
+  if (!l0_slowing_writes) {
+    PickFileWithExpiredTombstones();
+    if (!start_level_inputs_.empty()) {
+      compaction_reason_ = CompactionReason::kDeletePersistence;
+      return;
+    }
   }
 
   // Find the compactions by size on all levels.
@@ -311,6 +320,17 @@ void LevelCompactionBuilder::SetupInitialFiles() {
   }
   if (!start_level_inputs_.empty()) {
     return;
+  }
+
+  if (l0_slowing_writes) {
+    // Clear the score left by the size-based loop; FADE picks carry none.
+    start_level_score_ = 0;
+    parent_index_ = base_index_ = -1;
+    PickFileWithExpiredTombstones();
+    if (!start_level_inputs_.empty()) {
+      compaction_reason_ = CompactionReason::kDeletePersistence;
+      return;
+    }
   }
 
   // if we didn't find a compaction, check if there are any files marked for

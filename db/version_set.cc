@@ -3765,12 +3765,18 @@ void VersionStorageInfo::ComputeFilesWithExpiredTombstones(
     }
   }
 
+  // Deepest level first. A compaction from a shallower level pulls in the
+  // overlapping files of the level below, so picking L0 first would keep the
+  // base level busy and never let it drain. With a level 0 deadline shorter
+  // than an L0 compaction, an expired L0 file is always waiting and the base
+  // level grows without bound. Pushing deeper levels down first makes room
+  // before more data comes in, as size-based picking does.
   std::sort(files_with_expired_tombstones_.begin(),
             files_with_expired_tombstones_.end(),
             [&expiry_times](const std::pair<int, FileMetaData*>& a,
                             const std::pair<int, FileMetaData*>& b) {
               if (a.first != b.first) {
-                return a.first < b.first;
+                return a.first > b.first;
               }
               if (a.second->num_deletions != b.second->num_deletions) {
                 return a.second->num_deletions > b.second->num_deletions;

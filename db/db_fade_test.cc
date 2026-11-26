@@ -473,6 +473,123 @@ TEST_F(DBFadeTest, PicksExpiredL0File) {
   ASSERT_EQ("1,1,0,1", FilesPerLevel());
 }
 
+// Records the reason and start level of each automatic compaction, in the
+// order they begin.
+class CompactionOrderListener : public EventListener {
+ public:
+  void OnCompactionBegin(DB* /*db*/, const CompactionJobInfo& ci) override {
+    if (ci.compaction_reason == CompactionReason::kManualCompaction) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    order_.emplace_back(ci.compaction_reason, ci.base_input_level);
+  }
+
+  std::vector<std::pair<CompactionReason, int>> Order() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return order_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::pair<CompactionReason, int>> order_;
+};
+
+TEST_F(DBFadeTest, PicksDeepestExpiredLevelFirst) {
+  // An expired L0 file overlaps an expired L1 file. Compacting L0 first would
+  // pull the L1 file in and leave L1 no chance to drain, so with a short
+  // level 0 deadline L1 grows without bound. L1 must be pushed down first.
+  Options options = FadeOptions();
+  options.level0_file_num_compaction_trigger = 10;
+  // With T = 2, L0, L1 and L2 split the budget: deadlines {141, 423, 989}.
+  options.max_bytes_for_level_multiplier = 2;
+  auto listener = std::make_shared<CompactionOrderListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Put("z", "v"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(3);
+
+  Sleep(10 * kCadence);
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Delete("y"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+
+  Sleep(300);
+  // Tombstone times come from the seqno-to-time mapping, which gains an entry
+  // only when the sequence number has moved. Without this write, "c" would be
+  // dated to the start of the quiet period above, 300 seconds early.
+  ASSERT_OK(Put("m", "v"));
+  Sleep(kCadence);
+  ASSERT_OK(Delete("c"));
+  ASSERT_OK(Flush());
+  // Past both deadlines: 423 for the L1 file, 310 + 141 for the L0 file. The
+  // next deadlines, 310 + 423 for "c" in L1 and 989 for "b" and "y" in L2,
+  // are far off.
+  Sleep(160);
+  ASSERT_EQ("1,1,0,1", FilesPerLevel());
+
+  ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  // L1 is pushed down first, then the L0 file follows into L1.
+  const std::vector<std::pair<CompactionReason, int>> expected = {
+      {CompactionReason::kDeletePersistence, 1},
+      {CompactionReason::kDeletePersistence, 0}};
+  ASSERT_EQ(listener->Order(), expected);
+  ASSERT_EQ("0,1,1,1", FilesPerLevel());
+}
+
+TEST_F(DBFadeTest, StallingL0GoesBeforeExpiredFiles) {
+  // Expired files in deeper levels go first, but not once L0 is at the
+  // slowdown trigger: then writes are being delayed, and size-based picks
+  // must be able to drain L0.
+  Options options = FadeOptions();
+  options.level0_file_num_compaction_trigger = 2;
+  options.level0_slowdown_writes_trigger = 4;
+  options.level0_stop_writes_trigger = 8;
+  options.max_bytes_for_level_multiplier = 2;
+  auto listener = std::make_shared<CompactionOrderListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Put("z", "v"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(3);
+
+  Sleep(10 * kCadence);
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Delete("y"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+
+  // Past the L1 deadline of 423. The L0 files hold no tombstones.
+  Sleep(450);
+  for (int i = 0; i < 4; i++) {
+    ASSERT_OK(Put("c", "v" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_EQ("4,1,0,1", FilesPerLevel());
+
+  ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  const std::vector<std::pair<CompactionReason, int>> order = listener->Order();
+  ASSERT_FALSE(order.empty());
+  ASSERT_EQ(order[0].first, CompactionReason::kLevelL0FilesNum);
+  ASSERT_EQ(order[0].second, 0);
+  // The expired tombstones still move down afterwards.
+  int fade = 0;
+  for (const auto& [reason, level] : order) {
+    fade += reason == CompactionReason::kDeletePersistence ? 1 : 0;
+  }
+  ASSERT_GE(fade, 1);
+}
+
 TEST_F(DBFadeTest, LastLevelGetsNoShareOfThreshold) {
   Options options = FadeOptions();
   options.disable_auto_compactions = false;

@@ -1254,6 +1254,9 @@ TEST_F(DBFadePerDeleteTest, IngestedRangeTombstoneReleasesOldWal) {
 
   SleepSeconds(100 + 4 * kStep);
   ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+  // The flush thread deletes the old WAL after the flush is installed, which
+  // is when the wait above returns.
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
   VectorWalPtr wals;
   ASSERT_OK(db_->GetSortedWalFiles(wals));
   for (const auto& wal : wals) {

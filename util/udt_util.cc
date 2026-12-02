@@ -200,6 +200,12 @@ Status TimestampRecoveryHandler::TimedPutCF(uint32_t cf, const Slice& key,
 }
 
 Status TimestampRecoveryHandler::DeleteCF(uint32_t cf, const Slice& key) {
+  return DeleteCFWithValue(cf, key, Slice());
+}
+
+Status TimestampRecoveryHandler::DeleteCFWithValue(uint32_t cf,
+                                                   const Slice& key,
+                                                   const Slice& value) {
   std::string new_key_buf;
   Slice new_key;
   Status status =
@@ -207,7 +213,7 @@ Status TimestampRecoveryHandler::DeleteCF(uint32_t cf, const Slice& key) {
   if (!status.ok()) {
     return status;
   }
-  return WriteBatchInternal::Delete(new_batch_.get(), cf, new_key);
+  return WriteBatchInternal::Delete(new_batch_.get(), cf, new_key, value);
 }
 
 Status TimestampRecoveryHandler::SingleDeleteCF(uint32_t cf, const Slice& key) {

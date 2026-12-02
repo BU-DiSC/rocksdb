@@ -105,7 +105,8 @@ TEST_F(VersionEditTest, EncodeDecodeNewFile4) {
                kUnknownOldestAncestorTime, kUnknownFileCreationTime,
                300 /* epoch_number */, kUnknownFileChecksum,
                kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0, true,
-               kBig + 100, kBig + 200, kBig + 300);
+               /*min_timestamp=*/"", /*max_timestamp=*/"",
+               /*file_open_metadata=*/"", kBig + 100, kBig + 200, kBig + 300);
   edit.AddFile(4, 301, 3, 100, InternalKey("foo", kBig + 501, kTypeValue),
                InternalKey("zoo", kBig + 601, kTypeDeletion), kBig + 501,
                kBig + 601, false, Temperature::kUnknown, kInvalidBlobFileNumber,
@@ -117,7 +118,8 @@ TEST_F(VersionEditTest, EncodeDecodeNewFile4) {
                kBig + 602, true, Temperature::kUnknown, kInvalidBlobFileNumber,
                666, 888, 302 /* epoch_number */, kUnknownFileChecksum,
                kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0, true,
-               max_time, max_time, max_time);
+               /*min_timestamp=*/"", /*max_timestamp=*/"",
+               /*file_open_metadata=*/"", max_time, max_time, max_time);
   edit.AddFile(5, 303, 0, 100, InternalKey("foo", kBig + 503, kTypeBlobIndex),
                InternalKey("zoo", kBig + 603, kTypeBlobIndex), kBig + 503,
                kBig + 603, true, Temperature::kUnknown, 1001,
@@ -1185,7 +1187,7 @@ TEST_F(SubcompactionProgressTest, UnknownTags) {
 TEST_F(VersionEditTest, FileOpenMetadataEncodeDecode) {
   static const uint64_t kBig = 1ull << 50;
 
-  // Test 1: File with file_open_metadata set
+  // Test 1: File with file-open metadata and DPT fields.
   VersionEdit edit;
   edit.AddFile(3, 300, 0, 100, InternalKey("foo", kBig + 500, kTypeValue),
                InternalKey("zoo", kBig + 600, kTypeDeletion), kBig + 500,
@@ -1193,10 +1195,13 @@ TEST_F(VersionEditTest, FileOpenMetadataEncodeDecode) {
                kUnknownOldestAncestorTime, kUnknownFileCreationTime,
                300 /* epoch_number */, kUnknownFileChecksum,
                kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0, true);
-  // Set file_open_metadata on the added file
   auto& new_files = edit.GetMutableNewFiles();
   ASSERT_EQ(1u, new_files.size());
-  new_files[0].second.file_open_metadata = "test_metadata_content_12345";
+  FileMetaData& file = new_files[0].second;
+  file.file_open_metadata = "test_metadata_content_12345";
+  file.fd.expiration_time = kBig + 100;
+  file.fd.shortest_partial_ttl = kBig + 200;
+  file.fd.earliest_level_insertion_time = kBig + 300;
 
   // Test 2: File without file_open_metadata (empty)
   edit.AddFile(4, 301, 0, 200, InternalKey("bar", kBig + 501, kTypeValue),
@@ -1216,18 +1221,25 @@ TEST_F(VersionEditTest, FileOpenMetadataEncodeDecode) {
   auto& parsed_files = parsed.GetNewFiles();
   ASSERT_EQ(2u, parsed_files.size());
 
-  // First file should have metadata
+  // Both sets of metadata survive in the same file entry.
   ASSERT_EQ("test_metadata_content_12345",
             parsed_files[0].second.file_open_metadata);
+  ASSERT_EQ(kBig + 100, parsed_files[0].second.fd.expiration_time);
+  ASSERT_EQ(kBig + 200, parsed_files[0].second.fd.shortest_partial_ttl);
+  ASSERT_EQ(kBig + 300,
+            parsed_files[0].second.fd.earliest_level_insertion_time);
 
   // Second file should have empty metadata
   ASSERT_TRUE(parsed_files[1].second.file_open_metadata.empty());
 }
 
 TEST_F(VersionEditTest, FileOpenMetadataForwardCompatibility) {
-  // Test that a VersionEdit with kFileOpenMetadata can be decoded even if the
-  // reader doesn't know the tag. Tag 17 < kCustomTagNonSafeIgnoreMask (64),
-  // so it should be safely ignored.
+  // Keep the existing DPT tags and reserve a separate ignorable tag for
+  // file-open metadata.
+  ASSERT_EQ(17u, NewFileCustomTag::kExpirationTime);
+  ASSERT_EQ(18u, NewFileCustomTag::kShortestPartialTtl);
+  ASSERT_EQ(19u, NewFileCustomTag::kEarliestLevelInsertionTime);
+  ASSERT_EQ(20u, NewFileCustomTag::kFileOpenMetadata);
   static const uint64_t kBig = 1ull << 50;
 
   VersionEdit edit;

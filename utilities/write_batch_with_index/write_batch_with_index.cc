@@ -439,6 +439,19 @@ Status WriteBatchWithIndex::Delete(ColumnFamilyHandle* column_family,
   return s;
 }
 
+Status WriteBatchWithIndex::DeleteWithValue(ColumnFamilyHandle* column_family,
+                                            const Slice& key,
+                                            const Slice& value) {
+  const size_t last_entry_offset = rep->write_batch.GetDataSize();
+  const uint32_t cf_id = column_family->GetID();
+  Status s = WriteBatchInternal::Delete(&rep->write_batch, cf_id, key, value);
+  if (s.ok()) {
+    rep->write_batch.MaybeTrackTimestampSize(cf_id, 0);
+    rep->AddOrUpdateIndex(column_family, key, kDeleteRecord, last_entry_offset);
+  }
+  return s;
+}
+
 Status WriteBatchWithIndex::Delete(const Slice& key) {
   size_t last_entry_offset = rep->write_batch.GetDataSize();
   auto s = rep->write_batch.Delete(key);

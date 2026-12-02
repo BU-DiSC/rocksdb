@@ -965,12 +965,16 @@ class BlobDBImpl::BlobInserter : public WriteBatch::Handler {
   }
 
   Status DeleteCF(uint32_t column_family_id, const Slice& key) override {
+    return DeleteCFWithValue(column_family_id, key, Slice());
+  }
+
+  Status DeleteCFWithValue(uint32_t column_family_id, const Slice& key,
+                           const Slice& value) override {
     if (column_family_id != default_cf_id_) {
       return Status::NotSupported(
           "Blob DB doesn't support non-default column family.");
     }
-    Status s = WriteBatchInternal::Delete(&batch_, column_family_id, key);
-    return s;
+    return WriteBatchInternal::Delete(&batch_, column_family_id, key, value);
   }
 
   virtual Status DeleteRange(uint32_t column_family_id, const Slice& begin_key,

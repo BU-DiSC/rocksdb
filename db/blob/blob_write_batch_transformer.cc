@@ -253,7 +253,14 @@ Status BlobWriteBatchTransformer::PutEntityCF(uint32_t column_family_id,
 
 Status BlobWriteBatchTransformer::DeleteCF(uint32_t column_family_id,
                                            const Slice& key) {
-  return WriteBatchInternal::Delete(output_batch_, column_family_id, key);
+  return DeleteCFWithValue(column_family_id, key, Slice());
+}
+
+Status BlobWriteBatchTransformer::DeleteCFWithValue(uint32_t column_family_id,
+                                                    const Slice& key,
+                                                    const Slice& value) {
+  return WriteBatchInternal::Delete(output_batch_, column_family_id, key,
+                                    value);
 }
 
 Status BlobWriteBatchTransformer::SingleDeleteCF(uint32_t column_family_id,

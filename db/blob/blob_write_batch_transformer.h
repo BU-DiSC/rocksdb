@@ -121,6 +121,9 @@ class BlobWriteBatchTransformer : public WriteBatch::Handler {
 
   Status DeleteCF(uint32_t column_family_id, const Slice& key) override;
 
+  Status DeleteCFWithValue(uint32_t column_family_id, const Slice& key,
+                           const Slice& value) override;
+
   Status SingleDeleteCF(uint32_t column_family_id, const Slice& key) override;
 
   Status DeleteRangeCF(uint32_t column_family_id, const Slice& begin_key,

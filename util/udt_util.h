@@ -126,6 +126,9 @@ class TimestampRecoveryHandler : public WriteBatch::Handler {
 
   Status DeleteCF(uint32_t cf, const Slice& key) override;
 
+  Status DeleteCFWithValue(uint32_t cf, const Slice& key,
+                           const Slice& value) override;
+
   Status SingleDeleteCF(uint32_t cf, const Slice& key) override;
 
   Status DeleteRangeCF(uint32_t cf, const Slice& begin_key,

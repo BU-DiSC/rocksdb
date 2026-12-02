@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "db/db_impl/db_impl.h"
+#include "db/write_batch_internal.h"
 #include "port/port.h"
 #include "rocksdb/attribute_groups.h"
 #include "rocksdb/compaction_filter.h"
@@ -28,6 +29,7 @@
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
+#include "util/coding.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators.h"
@@ -5216,6 +5218,29 @@ TEST_P(TransactionTest, TimeoutTest) {
 
   delete txn1;
   delete txn2;
+}
+
+TEST_P(TransactionTest, RebuildPreservesDptDelete) {
+  if (txn_db_options.write_policy == WRITE_UNPREPARED) {
+    // WriteUnprepared recovery tracks keys from the original batch.
+    return;
+  }
+
+  std::string delete_value;
+  PutFixed64(&delete_value, 60);
+  PutFixed64(&delete_value, 100);
+  WriteBatch source;
+  ASSERT_OK(WriteBatchInternal::Delete(&source, 0, "key", delete_value));
+
+  for (bool indexed : {true, false}) {
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    if (!indexed) {
+      txn->DisableIndexing();
+    }
+    ASSERT_OK(txn->RebuildFromWriteBatch(&source));
+    ASSERT_EQ(txn->GetNumDeletes(), 1);
+    ASSERT_EQ(txn->GetWriteBatch()->GetWriteBatch()->Data(), source.Data());
+  }
 }
 
 TEST_P(TransactionTest, SingleDeleteTest) {

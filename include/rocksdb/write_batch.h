@@ -285,14 +285,11 @@ class WriteBatch : public WriteBatchBase {
           "non-default column family and DeleteCF not implemented");
     }
 
+    // Handlers that copy delete records should override this to retain value.
     virtual Status DeleteCFWithValue(uint32_t column_family_id,
-                                     const Slice& key, const Slice& value) {
-      if (column_family_id == 0) {
-        DeleteWithValue(key, value);
-        return Status::OK();
-      }
-      return Status::InvalidArgument(
-          "non-default column family and DeleteCF not implemented");
+                                     const Slice& key,
+                                     const Slice& /*value*/) {
+      return DeleteCF(column_family_id, key);
     }
 
     // If user-defined timestamp is enabled, then `key` includes timestamp.

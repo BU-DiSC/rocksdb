@@ -666,7 +666,12 @@ Status DBWithTTLImpl::Write(const WriteOptions& opts, WriteBatch* updates) {
                                        value_with_ts);
     }
     Status DeleteCF(uint32_t column_family_id, const Slice& key) override {
-      return WriteBatchInternal::Delete(&updates_ttl, column_family_id, key);
+      return DeleteCFWithValue(column_family_id, key, Slice());
+    }
+    Status DeleteCFWithValue(uint32_t column_family_id, const Slice& key,
+                             const Slice& value) override {
+      return WriteBatchInternal::Delete(&updates_ttl, column_family_id, key,
+                                         value);
     }
     Status DeleteRangeCF(uint32_t column_family_id, const Slice& begin_key,
                          const Slice& end_key) override {

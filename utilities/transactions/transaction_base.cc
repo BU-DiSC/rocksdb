@@ -16,6 +16,7 @@
 #include "rocksdb/db.h"
 #include "rocksdb/status.h"
 #include "util/cast_util.h"
+#include "util/coding.h"
 #include "util/string_util.h"
 #include "utilities/transactions/lock/lock_tracker.h"
 
@@ -934,12 +935,10 @@ void TransactionBaseImpl::UndoGetForUpdate(ColumnFamilyHandle* column_family,
 
 Status TransactionBaseImpl::RebuildFromWriteBatch(WriteBatch* src_batch) {
   struct IndexedWriteBatchBuilder : public WriteBatch::Handler {
-    Transaction* txn_;
+    TransactionBaseImpl* txn_;
     DBImpl* db_;
-    IndexedWriteBatchBuilder(Transaction* txn, DBImpl* db)
-        : txn_(txn), db_(db) {
-      assert(dynamic_cast<TransactionBaseImpl*>(txn_) != nullptr);
-    }
+    IndexedWriteBatchBuilder(TransactionBaseImpl* txn, DBImpl* db)
+        : txn_(txn), db_(db) {}
 
     Status PutCF(uint32_t cf, const Slice& key, const Slice& val) override {
       Slice user_key = GetUserKey(cf, key);
@@ -963,6 +962,36 @@ Status TransactionBaseImpl::RebuildFromWriteBatch(WriteBatch* src_batch) {
     Status DeleteCF(uint32_t cf, const Slice& key) override {
       Slice user_key = GetUserKey(cf, key);
       return txn_->Delete(db_->GetColumnFamilyHandle(cf), user_key);
+    }
+
+    Status DeleteCFWithValue(uint32_t cf, const Slice& key,
+                             const Slice& value) override {
+      // DPT deletes encode the duration followed by the original write time.
+      if (value.size() != 2 * sizeof(uint64_t) ||
+          DecodeFixed64(value.data()) == 0 || GetTimestampSize(cf) != 0) {
+        return DeleteCF(cf, key);
+      }
+
+      auto* column_family = db_->GetColumnFamilyHandle(cf);
+      Status s = txn_->TryLock(column_family, key, /*read_only=*/false,
+                               /*exclusive=*/true, /*do_validate=*/true,
+                               /*assume_tracked=*/false);
+      if (!s.ok()) {
+        return s;
+      }
+      if (txn_->IndexingEnabled()) {
+        s = txn_->write_batch_.DeleteWithValue(column_family, key, value);
+      } else {
+        auto* batch = txn_->write_batch_.GetWriteBatch();
+        s = WriteBatchInternal::Delete(batch, cf, key, value);
+        if (s.ok()) {
+          batch->MaybeTrackTimestampSize(cf, 0);
+        }
+      }
+      if (s.ok()) {
+        ++txn_->num_deletes_;
+      }
+      return s;
     }
 
     Status SingleDeleteCF(uint32_t cf, const Slice& key) override {

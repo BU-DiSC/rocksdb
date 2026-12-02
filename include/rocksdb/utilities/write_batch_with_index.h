@@ -387,11 +387,15 @@ class WriteBatchWithIndex : public WriteBatchBase {
 
  private:
   friend class PessimisticTransactionDB;
+  friend class TransactionBaseImpl;
   friend class WritePreparedTxn;
   friend class WriteUnpreparedTxn;
   friend class WriteBatchWithIndex_SubBatchCnt_Test;
   friend class WriteBatchWithIndexInternal;
   friend class WBWIMemTable;
+
+  Status DeleteWithValue(ColumnFamilyHandle* column_family, const Slice& key,
+                         const Slice& value);
 
   WBWIIterator* NewIterator(uint32_t cf_id) const;
 

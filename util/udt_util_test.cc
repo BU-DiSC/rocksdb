@@ -11,12 +11,20 @@
 #include "db/dbformat.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
 static const std::string kTestKeyWithoutTs = "key";
 static const std::string kValuePlaceHolder = "value";
 static const uint64_t kWriteUnixTime = 100;
+
+std::string DeleteValue() {
+  std::string value;
+  PutFixed64(&value, 60);
+  PutFixed64(&value, kWriteUnixTime);
+  return value;
+}
 }  // namespace
 
 class HandleTimestampSizeDifferenceTest : public testing::Test {
@@ -68,7 +76,11 @@ class HandleTimestampSizeDifferenceTest : public testing::Test {
       return AddKey(cf, key);
     }
 
-    Status DeleteCF(uint32_t cf, const Slice& key) override {
+    Status DeleteCFWithValue(uint32_t cf, const Slice& key,
+                             const Slice& value) override {
+      if (value != DeleteValue()) {
+        return Status::InvalidArgument("delete value changed");
+      }
       return AddKey(cf, key);
     }
 
@@ -140,7 +152,7 @@ class HandleTimestampSizeDifferenceTest : public testing::Test {
       std::string key;
       CreateKey(&key, ts_sz);
       ASSERT_OK(WriteBatchInternal::Put(batch, cf_id, key, kValuePlaceHolder));
-      ASSERT_OK(WriteBatchInternal::Delete(batch, cf_id, key));
+      ASSERT_OK(WriteBatchInternal::Delete(batch, cf_id, key, DeleteValue()));
       ASSERT_OK(WriteBatchInternal::SingleDelete(batch, cf_id, key));
       ASSERT_OK(WriteBatchInternal::DeleteRange(batch, cf_id, key, key));
       ASSERT_OK(

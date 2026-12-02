@@ -34,11 +34,12 @@
 #undef min
 #endif
 
-jlong rocksdb_open_helper(JNIEnv* env, jlong jopt_handle, jstring jdb_path,
-                          std::function<ROCKSDB_NAMESPACE::Status(
-                              const ROCKSDB_NAMESPACE::Options&,
-                              const std::string&, ROCKSDB_NAMESPACE::DB**)>
-                              open_fn) {
+jlong rocksdb_open_helper(
+    JNIEnv* env, jlong jopt_handle, jstring jdb_path,
+    std::function<ROCKSDB_NAMESPACE::Status(
+        const ROCKSDB_NAMESPACE::Options&, const std::string&,
+        std::unique_ptr<ROCKSDB_NAMESPACE::DB>*)>
+        open_fn) {
   const char* db_path = env->GetStringUTFChars(jdb_path, nullptr);
   if (db_path == nullptr) {
     // exception thrown: OutOfMemoryError
@@ -46,13 +47,13 @@ jlong rocksdb_open_helper(JNIEnv* env, jlong jopt_handle, jstring jdb_path,
   }
 
   auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jopt_handle);
-  ROCKSDB_NAMESPACE::DB* db = nullptr;
+  std::unique_ptr<ROCKSDB_NAMESPACE::DB> db;
   ROCKSDB_NAMESPACE::Status s = open_fn(*opt, db_path, &db);
 
   env->ReleaseStringUTFChars(jdb_path, db_path);
 
   if (s.ok()) {
-    return GET_CPLUSPLUS_POINTER(db);
+    return GET_CPLUSPLUS_POINTER(db.release());
   } else {
     ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(env, s);
     return 0;
@@ -67,11 +68,12 @@ jlong rocksdb_open_helper(JNIEnv* env, jlong jopt_handle, jstring jdb_path,
 jlong Java_org_rocksdb_RocksDB_open__JLjava_lang_String_2(JNIEnv* env, jclass,
                                                           jlong jopt_handle,
                                                           jstring jdb_path) {
-  return rocksdb_open_helper(env, jopt_handle, jdb_path,
-                             (ROCKSDB_NAMESPACE::Status(*)(
-                                 const ROCKSDB_NAMESPACE::Options&,
-                                 const std::string&, ROCKSDB_NAMESPACE::DB**)) &
-                                 ROCKSDB_NAMESPACE::DB::Open);
+  return rocksdb_open_helper(
+      env, jopt_handle, jdb_path,
+      [](const ROCKSDB_NAMESPACE::Options& options, const std::string& db_path,
+         std::unique_ptr<ROCKSDB_NAMESPACE::DB>* db) {
+        return ROCKSDB_NAMESPACE::DB::Open(options, db_path, db);
+      });
 }
 
 /*
@@ -87,7 +89,7 @@ jlong Java_org_rocksdb_RocksDB_openROnly__JLjava_lang_String_2Z(
       env, jopt_handle, jdb_path,
       [error_if_wal_file_exists](const ROCKSDB_NAMESPACE::Options& options,
                                  const std::string& db_path,
-                                 ROCKSDB_NAMESPACE::DB** db) {
+                                 std::unique_ptr<ROCKSDB_NAMESPACE::DB>* db) {
         return ROCKSDB_NAMESPACE::DB::OpenForReadOnly(options, db_path, db,
                                                       error_if_wal_file_exists);
       });
@@ -100,7 +102,7 @@ jlongArray rocksdb_open_helper(
         const ROCKSDB_NAMESPACE::DBOptions&, const std::string&,
         const std::vector<ROCKSDB_NAMESPACE::ColumnFamilyDescriptor>&,
         std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>*,
-        ROCKSDB_NAMESPACE::DB**)>
+        std::unique_ptr<ROCKSDB_NAMESPACE::DB>*)>
         open_fn) {
   const char* db_path = env->GetStringUTFChars(jdb_path, nullptr);
   if (db_path == nullptr) {
@@ -141,7 +143,7 @@ jlongArray rocksdb_open_helper(
 
   auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::DBOptions*>(jopt_handle);
   std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*> cf_handles;
-  ROCKSDB_NAMESPACE::DB* db = nullptr;
+  std::unique_ptr<ROCKSDB_NAMESPACE::DB> db;
   ROCKSDB_NAMESPACE::Status s =
       open_fn(*opt, db_path, column_families, &cf_handles, &db);
 
@@ -157,7 +159,7 @@ jlongArray rocksdb_open_helper(
   const jsize resultsLen = 1 + len_cols;  // db handle + column family handles
   std::unique_ptr<jlong[]> results =
       std::unique_ptr<jlong[]>(new jlong[resultsLen]);
-  results[0] = GET_CPLUSPLUS_POINTER(db);
+  results[0] = GET_CPLUSPLUS_POINTER(db.release());
   for (int i = 1; i <= len_cols; i++) {
     results[i] = GET_CPLUSPLUS_POINTER(cf_handles[i - 1]);
   }
@@ -196,7 +198,7 @@ jlongArray Java_org_rocksdb_RocksDB_openROnly__JLjava_lang_String_2_3_3B_3JZ(
           const std::vector<ROCKSDB_NAMESPACE::ColumnFamilyDescriptor>&
               column_families,
           std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>* handles,
-          ROCKSDB_NAMESPACE::DB** db) {
+          std::unique_ptr<ROCKSDB_NAMESPACE::DB>* db) {
         return ROCKSDB_NAMESPACE::DB::OpenForReadOnly(
             options, db_path, column_families, handles, db,
             error_if_wal_file_exists);
@@ -213,12 +215,15 @@ jlongArray Java_org_rocksdb_RocksDB_open__JLjava_lang_String_2_3_3B_3J(
     jobjectArray jcolumn_names, jlongArray jcolumn_options) {
   return rocksdb_open_helper(
       env, jopt_handle, jdb_path, jcolumn_names, jcolumn_options,
-      (ROCKSDB_NAMESPACE::Status(*)(
-          const ROCKSDB_NAMESPACE::DBOptions&, const std::string&,
-          const std::vector<ROCKSDB_NAMESPACE::ColumnFamilyDescriptor>&,
-          std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>*,
-          ROCKSDB_NAMESPACE::DB**)) &
-          ROCKSDB_NAMESPACE::DB::Open);
+      [](const ROCKSDB_NAMESPACE::DBOptions& options,
+         const std::string& db_path,
+         const std::vector<ROCKSDB_NAMESPACE::ColumnFamilyDescriptor>&
+             column_families,
+         std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>* handles,
+         std::unique_ptr<ROCKSDB_NAMESPACE::DB>* db) {
+        return ROCKSDB_NAMESPACE::DB::Open(options, db_path, column_families,
+                                           handles, db);
+      });
 }
 
 /*
@@ -240,7 +245,7 @@ jlong Java_org_rocksdb_RocksDB_openAsSecondary__JLjava_lang_String_2Ljava_lang_S
       env, jopt_handle, jdb_path,
       [secondary_db_path](const ROCKSDB_NAMESPACE::Options& options,
                           const std::string& db_path,
-                          ROCKSDB_NAMESPACE::DB** db) {
+                          std::unique_ptr<ROCKSDB_NAMESPACE::DB>* db) {
         return ROCKSDB_NAMESPACE::DB::OpenAsSecondary(options, db_path,
                                                       secondary_db_path, db);
       });
@@ -276,7 +281,7 @@ Java_org_rocksdb_RocksDB_openAsSecondary__JLjava_lang_String_2Ljava_lang_String_
           const std::vector<ROCKSDB_NAMESPACE::ColumnFamilyDescriptor>&
               column_families,
           std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>* handles,
-          ROCKSDB_NAMESPACE::DB** db) {
+          std::unique_ptr<ROCKSDB_NAMESPACE::DB>* db) {
         return ROCKSDB_NAMESPACE::DB::OpenAsSecondary(
             options, db_path, secondary_db_path, column_families, handles, db);
       });
@@ -1563,6 +1568,85 @@ jbyteArray Java_org_rocksdb_RocksDB_get__JJ_3BIIJ(
   }
 }
 
+jobject Java_org_rocksdb_RocksDB_getWithMetadata(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jropt_handle, jbyteArray jkey,
+    jint jkey_off, jint jkey_len, jlong jcf_handle) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  ROCKSDB_NAMESPACE::ColumnFamilyHandle* cf_handle =
+      jcf_handle == 0
+          ? db->DefaultColumnFamily()
+          : ROCKSDB_NAMESPACE::ColumnFamilyJNIHelpers::handleFromJLong(
+                env, jcf_handle);
+  if (cf_handle == nullptr) {
+    return nullptr;
+  }
+
+  try {
+    ROCKSDB_NAMESPACE::JByteArraySlice key(env, jkey, jkey_off, jkey_len);
+    ROCKSDB_NAMESPACE::JByteArrayPinnableSlice value(env);
+    ROCKSDB_NAMESPACE::OutputMetadata output_metadata;
+    output_metadata.WantNewerVersionPresent();
+    if (cf_handle->GetComparator()->timestamp_size() > 0) {
+      output_metadata.WantTimestamp();
+    }
+    const ROCKSDB_NAMESPACE::Status s = db->GetWithMetadata(
+        *reinterpret_cast<ROCKSDB_NAMESPACE::ReadOptions*>(jropt_handle),
+        cf_handle, key.slice(), &value.pinnable_slice(), &output_metadata);
+    if (!s.ok() && !s.IsNotFound()) {
+      ROCKSDB_NAMESPACE::KVException::ThrowOnError(env, s);
+    }
+
+    jclass result_class = env->FindClass("org/rocksdb/GetWithMetadataResult");
+    if (result_class == nullptr) {
+      return nullptr;
+    }
+    jmethodID constructor =
+        env->GetMethodID(result_class, "<init>", "([B[BZ)V");
+    if (constructor == nullptr) {
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    jbyteArray jvalue_array = s.ok() ? value.NewByteArray() : nullptr;
+    if (s.ok() && jvalue_array == nullptr) {
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    const std::string empty_timestamp;
+    const std::string& timestamp = output_metadata.timestamp.has_value()
+                                       ? *output_metadata.timestamp
+                                       : empty_timestamp;
+    jbyteArray jtimestamp =
+        ROCKSDB_NAMESPACE::JniUtil::createJavaByteArrayWithSizeCheck(
+            env, timestamp.data(), static_cast<jint>(timestamp.size()));
+    if (jtimestamp == nullptr) {
+      if (jvalue_array != nullptr) {
+        env->DeleteLocalRef(jvalue_array);
+      }
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    jobject result = env->NewObject(
+        result_class, constructor, jvalue_array, jtimestamp,
+        static_cast<jboolean>(*output_metadata.newer_version_present));
+    if (result == nullptr) {
+      if (jvalue_array != nullptr) {
+        env->DeleteLocalRef(jvalue_array);
+      }
+      env->DeleteLocalRef(jtimestamp);
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    if (jvalue_array != nullptr) {
+      env->DeleteLocalRef(jvalue_array);
+    }
+    env->DeleteLocalRef(jtimestamp);
+    env->DeleteLocalRef(result_class);
+    return result;
+  } catch (ROCKSDB_NAMESPACE::KVException&) {
+    return nullptr;
+  }
+}
+
 /*
  * Class:     org_rocksdb_RocksDB
  * Method:    get
@@ -1800,6 +1884,114 @@ jobjectArray Java_org_rocksdb_RocksDB_multiGet__JJ_3_3B_3I_3I_3J(
 
   return ROCKSDB_NAMESPACE::MultiGetJNIValues::byteArrays(env, values,
                                                           statuses);
+}
+
+jobjectArray Java_org_rocksdb_RocksDB_multiGetWithMetadata(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jropt_handle,
+    jobjectArray jkeys, jintArray jkey_offs, jintArray jkey_lens,
+    jlongArray jcolumn_family_handles) {
+  ROCKSDB_NAMESPACE::MultiGetJNIKeys keys;
+  if (!keys.fromByteArrays(env, jkeys, jkey_offs, jkey_lens)) {
+    return nullptr;
+  }
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  std::vector<ROCKSDB_NAMESPACE::ColumnFamilyHandle*> cf_handles;
+  if (jcolumn_family_handles == nullptr) {
+    cf_handles.assign(keys.size(), db->DefaultColumnFamily());
+  } else {
+    auto handles =
+        ROCKSDB_NAMESPACE::ColumnFamilyJNIHelpers::handlesFromJLongArray(
+            env, jcolumn_family_handles);
+    if (!handles) {
+      return nullptr;
+    }
+    cf_handles = std::move(*handles);
+  }
+
+  std::vector<ROCKSDB_NAMESPACE::PinnableSlice> values(keys.size());
+  std::vector<ROCKSDB_NAMESPACE::Status> statuses(keys.size());
+  ROCKSDB_NAMESPACE::MultiGetOutputMetadata output_metadata;
+  output_metadata.WantNewerVersionPresent();
+  for (ROCKSDB_NAMESPACE::ColumnFamilyHandle* cf_handle : cf_handles) {
+    if (cf_handle->GetComparator()->timestamp_size() > 0) {
+      output_metadata.WantTimestamps();
+      break;
+    }
+  }
+  db->MultiGetWithMetadata(
+      *reinterpret_cast<ROCKSDB_NAMESPACE::ReadOptions*>(jropt_handle),
+      keys.size(), cf_handles.data(), keys.data(), values.data(),
+      statuses.data(), &output_metadata);
+
+  jclass result_class = env->FindClass("org/rocksdb/GetWithMetadataResult");
+  if (result_class == nullptr) {
+    return nullptr;
+  }
+  jmethodID constructor = env->GetMethodID(result_class, "<init>", "([B[BZ)V");
+  if (constructor == nullptr) {
+    env->DeleteLocalRef(result_class);
+    return nullptr;
+  }
+  jobjectArray results = env->NewObjectArray(static_cast<jsize>(keys.size()),
+                                             result_class, nullptr);
+  if (results == nullptr) {
+    env->DeleteLocalRef(result_class);
+    return nullptr;
+  }
+
+  const std::string empty_timestamp;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!statuses[i].ok() && !statuses[i].IsNotFound()) {
+      ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(env, statuses[i]);
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    jbyteArray jvalue_array =
+        statuses[i].ok()
+            ? ROCKSDB_NAMESPACE::JniUtil::createJavaByteArrayWithSizeCheck(
+                  env, values[i].data(), static_cast<jint>(values[i].size()))
+            : nullptr;
+    if (statuses[i].ok() && jvalue_array == nullptr) {
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    const std::string& timestamp = output_metadata.timestamps.has_value()
+                                       ? (*output_metadata.timestamps)[i]
+                                       : empty_timestamp;
+    jbyteArray jtimestamp =
+        ROCKSDB_NAMESPACE::JniUtil::createJavaByteArrayWithSizeCheck(
+            env, timestamp.data(), static_cast<jint>(timestamp.size()));
+    if (jtimestamp == nullptr) {
+      if (jvalue_array != nullptr) {
+        env->DeleteLocalRef(jvalue_array);
+      }
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    jobject result = env->NewObject(
+        result_class, constructor, jvalue_array, jtimestamp,
+        static_cast<jboolean>((*output_metadata.newer_version_present)[i]));
+    if (result == nullptr) {
+      if (jvalue_array != nullptr) {
+        env->DeleteLocalRef(jvalue_array);
+      }
+      env->DeleteLocalRef(jtimestamp);
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+    env->SetObjectArrayElement(results, static_cast<jsize>(i), result);
+    if (jvalue_array != nullptr) {
+      env->DeleteLocalRef(jvalue_array);
+    }
+    env->DeleteLocalRef(jtimestamp);
+    env->DeleteLocalRef(result);
+    if (env->ExceptionCheck()) {
+      env->DeleteLocalRef(result_class);
+      return nullptr;
+    }
+  }
+  env->DeleteLocalRef(result_class);
+  return results;
 }
 
 /*
@@ -2537,6 +2729,11 @@ jlongArray Java_org_rocksdb_RocksDB_getApproximateSizes(
         (include_flags |
          ROCKSDB_NAMESPACE::DB::SizeApproximationFlags::INCLUDE_FILES);
   }
+  if (jinclude_flags & 4) {
+    include_flags =
+        (include_flags |
+         ROCKSDB_NAMESPACE::DB::SizeApproximationFlags::INCLUDE_BLOB_FILES);
+  }
 
   db->GetApproximateSizes(cf_handle, ranges.get(),
                           static_cast<int>(range_count), sizes.get(),
@@ -2980,6 +3177,28 @@ void Java_org_rocksdb_RocksDB_continueBackgroundWork(JNIEnv* env, jclass,
 
 /*
  * Class:     org_rocksdb_RocksDB
+ * Method:    abortAllCompactions
+ * Signature: (J)V
+ */
+void Java_org_rocksdb_RocksDB_abortAllCompactions(JNIEnv*, jclass,
+                                                  jlong jdb_handle) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  db->AbortAllCompactions();
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
+ * Method:    resumeAllCompactions
+ * Signature: (J)V
+ */
+void Java_org_rocksdb_RocksDB_resumeAllCompactions(JNIEnv*, jclass,
+                                                   jlong jdb_handle) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  db->ResumeAllCompactions();
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
  * Method:    enableAutoCompaction
  * Signature: (J[J)V
  */
@@ -3023,17 +3242,9 @@ jint Java_org_rocksdb_RocksDB_numberLevels(JNIEnv*, jclass, jlong jdb_handle,
  * Signature: (JJ)I
  */
 jint Java_org_rocksdb_RocksDB_maxMemCompactionLevel(JNIEnv*, jclass,
-                                                    jlong jdb_handle,
-                                                    jlong jcf_handle) {
-  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
-  ROCKSDB_NAMESPACE::ColumnFamilyHandle* cf_handle;
-  if (jcf_handle == 0) {
-    cf_handle = db->DefaultColumnFamily();
-  } else {
-    cf_handle =
-        reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(jcf_handle);
-  }
-  return static_cast<jint>(db->MaxMemCompactionLevel(cf_handle));
+                                                    jlong /*jdb_handle*/,
+                                                    jlong /*jcf_handle*/) {
+  return 0;
 }
 
 /*
@@ -3257,7 +3468,7 @@ jlong Java_org_rocksdb_RocksDB_getUpdatesSince(JNIEnv* env, jclass,
   auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
   ROCKSDB_NAMESPACE::SequenceNumber sequence_number =
       static_cast<ROCKSDB_NAMESPACE::SequenceNumber>(jsequence_number);
-  std::unique_ptr<ROCKSDB_NAMESPACE::TransactionLogIterator> iter;
+  std::unique_ptr<ROCKSDB_NAMESPACE::WalIterator> iter;
   ROCKSDB_NAMESPACE::Status s = db->GetUpdatesSince(sequence_number, &iter);
   if (s.ok()) {
     return GET_CPLUSPLUS_POINTER(iter.release());

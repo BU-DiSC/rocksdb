@@ -81,7 +81,12 @@ class MemTableRep {
     virtual int operator()(const char* prefix_len_key,
                            const Slice& key) const = 0;
 
-    virtual ~KeyComparator() {}
+    KeyComparator() = default;
+    KeyComparator(const KeyComparator&) = default;
+    KeyComparator& operator=(const KeyComparator&) = default;
+    KeyComparator(KeyComparator&&) = default;
+    KeyComparator& operator=(KeyComparator&&) = default;
+    virtual ~KeyComparator() = default;
   };
 
   explicit MemTableRep(Allocator* allocator) : allocator_(allocator) {}
@@ -211,6 +216,26 @@ class MemTableRep {
     return Status::NotSupported("GetAndValidate() not implemented.");
   }
 
+  // Batch lookup of multiple sorted keys. For each key, finds the first
+  // matching entry and calls callback_func with callback_args[i] and the
+  // entry. Continues calling for subsequent entries until callback_func
+  // returns false.
+  //
+  // Keys must be memtable-encoded and in non-decreasing order. Implementations
+  // may exploit the sorted key order for more efficient lookups.
+  //
+  // When detect_key_out_of_order is true, validates key ordering during
+  // traversal and returns Corruption if out-of-order keys are found.
+  // When key_validation_callback is non-null, calls it on each visited node.
+  //
+  // Default implementation calls Get() per key via an iterator.
+  virtual Status MultiGet(
+      size_t num_keys, const char* const* keys, void** callback_args,
+      bool (*callback_func)(void* arg, const char* entry),
+      bool allow_data_in_errors = false, bool detect_key_out_of_order = false,
+      const std::function<Status(const char*, bool)>& key_validation_callback =
+          nullptr);
+
   virtual uint64_t ApproximateNumEntries(const Slice& /*start_ikey*/,
                                          const Slice& /*end_key*/) {
     return 0;
@@ -231,7 +256,7 @@ class MemTableRep {
   // that was allocated through the allocator.  Safe to call from any thread.
   virtual size_t ApproximateMemoryUsage() = 0;
 
-  virtual ~MemTableRep() {}
+  virtual ~MemTableRep() = default;
 
   // Iteration over the contents of a skip collection
   class Iterator {
@@ -239,7 +264,7 @@ class MemTableRep {
     // Initialize an iterator over the specified collection.
     // The returned iterator is not valid.
     // explicit Iterator(const MemTableRep* collection);
-    virtual ~Iterator() {}
+    virtual ~Iterator() = default;
 
     // Returns true iff the iterator is positioned at a valid node.
     virtual bool Valid() const = 0;
@@ -338,7 +363,7 @@ class MemTableRep {
 // new MemTableRep objects
 class MemTableRepFactory : public Customizable {
  public:
-  ~MemTableRepFactory() override {}
+  ~MemTableRepFactory() override = default;
 
   static const char* Type() { return "MemTableRepFactory"; }
   static Status CreateFromString(const ConfigOptions& config_options,

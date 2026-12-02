@@ -17,11 +17,23 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <functional>
+#include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <thread>
+
+#ifndef OS_WIN
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "file/filename.h"
+#include "port/lang.h"
 #include "rocksdb/file_system.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
@@ -29,8 +41,183 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// A binary log that records injected errors directly to a file.
+// Thread-safe for concurrent writes. The log file can be flushed on exit or
+// from a signal handler so records survive clean exits and crash paths.
+// Disabled on big-endian platforms because the decoder expects little-endian
+// fields in the native Entry layout.
+class InjectedErrorLog {
+ public:
+  static constexpr size_t kMaxOpNameLen = 32;
+  static constexpr size_t kMaxFileNameLen = 72;
+  static constexpr size_t kMaxStatusMessageLen = 56;
+  static constexpr size_t kMaxDetailPayloadLen = 48;
+  static constexpr uint8_t kDetailNone = 0;
+  static constexpr uint8_t kDetailTwoFiles = 1;
+  static constexpr uint8_t kDetailSizeAndHead = 2;
+  static constexpr uint8_t kDetailOffsetSizeAndHead = 3;
+  static constexpr uint8_t kDetailOffsetAndSize = 4;
+  static constexpr uint8_t kDetailSize = 5;
+  static constexpr uint8_t kDetailCount = 6;
+  static constexpr uint8_t kDetailReqOffsetAndSize = 7;
+
+  struct EntryDetail {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t count = 0;
+    uint32_t req_idx = 0;
+    char payload[kMaxDetailPayloadLen] = {};
+  };
+
+  static_assert(sizeof(EntryDetail) == 72,
+                "Injected error log detail size must stay stable");
+
+  struct TaggedEntryDetail {
+    uint8_t kind = kDetailNone;
+    EntryDetail entry;
+  };
+
+  struct Entry {
+    uint64_t timestamp_us;
+    uint64_t thread_id;
+    EntryDetail detail;
+    uint8_t detail_kind;
+    uint8_t detail_payload_size;
+    uint8_t retryable;
+    uint8_t data_loss;
+    char op_name[kMaxOpNameLen];
+    char file_name[kMaxFileNameLen];
+    char status_message[kMaxStatusMessageLen];
+    // Explicit tail padding so the size does not depend on the alignment of
+    // uint64_t (4 bytes on i386, 8 bytes on most other targets).
+    uint8_t padding[4];
+  };
+
+  static_assert(sizeof(Entry) == 256,
+                "Injected error log entry size must stay stable");
+
+  explicit InjectedErrorLog(const std::string& path);
+  ~InjectedErrorLog();
+  InjectedErrorLog(const InjectedErrorLog&) = delete;
+  InjectedErrorLog& operator=(const InjectedErrorLog&) = delete;
+  InjectedErrorLog(InjectedErrorLog&&) = delete;
+  InjectedErrorLog& operator=(InjectedErrorLog&&) = delete;
+
+  void Record(const Slice& op_name, const Slice& file_name,
+              const TaggedEntryDetail& detail, const IOStatus& status);
+
+  // Format the first few bytes of a buffer as hex for logging.
+  // Returns a string like "ab cd ef 01 02 ..."
+  static std::string HexHead(const char* data, size_t size,
+                             size_t max_bytes = 8) {
+    std::string result;
+    size_t n = std::min(size, max_bytes);
+    static const char kHexDigits[] = "0123456789abcdef";
+    result.reserve(n * 3 + ((size > max_bytes) ? 4 : 0));
+    for (size_t i = 0; i < n; i++) {
+      if (i > 0) {
+        result.push_back(' ');
+      }
+      uint8_t byte = static_cast<uint8_t>(data[i]);
+      result.push_back(kHexDigits[byte >> 4]);
+      result.push_back(kHexDigits[byte & 0x0f]);
+    }
+    if (size > max_bytes) {
+      result.append(" ...");
+    }
+    return result;
+  }
+
+  // Flush the already-appended log file so crash/termination paths preserve
+  // the most recent records.
+  void Flush() const;
+
+ private:
+  std::atomic<uint64_t> next_write_offset_;
+  const int log_fd_;
+};
+
 class TestFSWritableFile;
 class FaultInjectionTestFS;
+
+// Fixed-size detail builders for injected error logging.
+// These avoid hot-path string formatting while keeping the detail payload owned
+// and reusable by the on-disk entry layout.
+namespace fault_injection_detail {
+
+using TaggedEntryDetail = InjectedErrorLog::TaggedEntryDetail;
+
+inline void CopyPayloadBytes(const Slice& src, char* dst, size_t dst_len) {
+  const size_t copied = std::min(src.size(), dst_len);
+  if (copied > 0) {
+    std::memcpy(dst, src.data(), copied);
+  }
+}
+
+inline TaggedEntryDetail NoDetail() { return TaggedEntryDetail(); }
+
+inline TaggedEntryDetail TwoFiles(const std::string& /*f1*/,
+                                  const std::string& f2) {
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailTwoFiles;
+  detail.entry.size = static_cast<uint64_t>(f2.size());
+  CopyPayloadBytes(Slice(f2), detail.entry.payload,
+                   sizeof(detail.entry.payload));
+  return detail;
+}
+
+inline TaggedEntryDetail SizeAndHead(const Slice& data) {
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailSizeAndHead;
+  detail.entry.size = static_cast<uint64_t>(data.size());
+  CopyPayloadBytes(data, detail.entry.payload, sizeof(detail.entry.payload));
+  return detail;
+}
+
+inline TaggedEntryDetail OffsetSizeAndHead(uint64_t offset, const Slice& data) {
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailOffsetSizeAndHead;
+  detail.entry.offset = offset;
+  detail.entry.size = static_cast<uint64_t>(data.size());
+  CopyPayloadBytes(data, detail.entry.payload, sizeof(detail.entry.payload));
+  return detail;
+}
+
+inline TaggedEntryDetail OffsetAndSize(uint64_t offset, size_t n) {
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailOffsetAndSize;
+  detail.entry.offset = offset;
+  detail.entry.size = static_cast<uint64_t>(n);
+  return detail;
+}
+
+inline TaggedEntryDetail Size(uint64_t size) {
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailSize;
+  detail.entry.size = size;
+  return detail;
+}
+
+inline TaggedEntryDetail Count(size_t count) {
+  assert(count <= std::numeric_limits<uint32_t>::max());
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailCount;
+  detail.entry.count = static_cast<uint32_t>(count);
+  return detail;
+}
+
+inline TaggedEntryDetail ReqOffsetAndSize(size_t req_idx, uint64_t offset,
+                                          size_t n) {
+  assert(req_idx <= std::numeric_limits<uint32_t>::max());
+  TaggedEntryDetail detail;
+  detail.kind = InjectedErrorLog::kDetailReqOffsetAndSize;
+  detail.entry.req_idx = static_cast<uint32_t>(req_idx);
+  detail.entry.offset = offset;
+  detail.entry.size = static_cast<uint64_t>(n);
+  return detail;
+}
+
+}  // namespace fault_injection_detail
 
 enum class FaultInjectionIOType {
   kRead = 0,
@@ -57,15 +244,17 @@ struct FSFileState {
   IOStatus DropRandomUnsyncedData(Random* rand);
 };
 
-// A wrapper around WritableFileWriter* file
-// is written to or sync'ed.
+// A per-file fault-injection wrapper around FSWritableFile. It injects
+// write/metadata faults while reporting path-level state transitions back to
+// FaultInjectionTestFS.
 class TestFSWritableFile : public FSWritableFile {
  public:
   explicit TestFSWritableFile(const std::string& fname,
                               const FileOptions& file_opts,
                               std::unique_ptr<FSWritableFile>&& f,
-                              FaultInjectionTestFS* fs);
-  virtual ~TestFSWritableFile();
+                              FaultInjectionTestFS* fs,
+                              bool reopened_for_write = false);
+  ~TestFSWritableFile() override;
   IOStatus Append(const Slice& data, const IOOptions&,
                   IODebugContext*) override;
   IOStatus Append(const Slice& data, const IOOptions& options,
@@ -97,23 +286,31 @@ class TestFSWritableFile : public FSWritableFile {
   }
 
  private:
+  IOStatus CloseImpl(const IOOptions& options, IODebugContext* dbg);
+  IOStatus ValidateWrite(const char* op_name);
+
   FSFileState state_;  // Need protection by mutex_
   FileOptions file_opts_;
   std::unique_ptr<FSWritableFile> target_;
-  bool writable_file_opened_;
+  // Whether this wrapper may still forward Close() to target_. The
+  // FSWritableFile contract treats the file as closed after the first Close()
+  // attempt regardless of returned status, so later Close() calls are
+  // wrapper-level no-ops here.
+  bool should_forward_close_;
   FaultInjectionTestFS* fs_;
   port::Mutex mutex_;
   const bool unsync_data_loss_;
+  const bool reopened_for_write_;
 };
 
-// A wrapper around FSRandomRWFile* file
-// is read from/write to or sync'ed.
+// A per-file fault-injection wrapper around FSRandomRWFile that reports
+// path-level close transitions back to FaultInjectionTestFS.
 class TestFSRandomRWFile : public FSRandomRWFile {
  public:
   explicit TestFSRandomRWFile(const std::string& fname,
                               std::unique_ptr<FSRandomRWFile>&& f,
                               FaultInjectionTestFS* fs);
-  virtual ~TestFSRandomRWFile();
+  ~TestFSRandomRWFile() override;
   IOStatus Write(uint64_t offset, const Slice& data, const IOOptions& options,
                  IODebugContext* dbg) override;
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
@@ -141,7 +338,7 @@ class TestFSRandomAccessFile : public FSRandomAccessFile {
   explicit TestFSRandomAccessFile(const std::string& fname,
                                   std::unique_ptr<FSRandomAccessFile>&& f,
                                   FaultInjectionTestFS* fs);
-  ~TestFSRandomAccessFile() override {}
+  ~TestFSRandomAccessFile() override = default;
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
                 Slice* result, char* scratch,
                 IODebugContext* dbg) const override;
@@ -161,11 +358,15 @@ class TestFSRandomAccessFile : public FSRandomAccessFile {
   IOStatus GetFileSize(uint64_t* file_size) override;
 
  private:
+  std::string fname_;
   std::unique_ptr<FSRandomAccessFile> target_;
   FaultInjectionTestFS* fs_;
   const bool is_sst_;
 };
 
+// A per-file fault-injection wrapper around FSSequentialFile that can surface
+// injected read faults and simulated unsynced data through
+// FaultInjectionTestFS.
 class TestFSSequentialFile : public FSSequentialFileOwnerWrapper {
  public:
   explicit TestFSSequentialFile(std::unique_ptr<FSSequentialFile>&& f,
@@ -186,12 +387,14 @@ class TestFSSequentialFile : public FSSequentialFileOwnerWrapper {
   uint64_t target_read_pos_ = 0;
 };
 
+// A fault-injection wrapper around FSDirectory that surfaces metadata faults
+// through FaultInjectionTestFS.
 class TestFSDirectory : public FSDirectory {
  public:
   explicit TestFSDirectory(FaultInjectionTestFS* fs, std::string dirname,
                            FSDirectory* dir)
       : fs_(fs), dirname_(std::move(dirname)), dir_(dir) {}
-  ~TestFSDirectory() {}
+  ~TestFSDirectory() override = default;
 
   IOStatus Fsync(const IOOptions& options, IODebugContext* dbg) override;
 
@@ -209,7 +412,9 @@ class TestFSDirectory : public FSDirectory {
 
 class FaultInjectionTestFS : public FileSystemWrapper {
  public:
-  explicit FaultInjectionTestFS(const std::shared_ptr<FileSystem>& base)
+  explicit FaultInjectionTestFS(
+      const std::shared_ptr<FileSystem>& base,
+      const std::string& injected_error_log_path = std::string())
       : FileSystemWrapper(base),
         filesystem_active_(true),
         filesystem_writable_(false),
@@ -222,9 +427,17 @@ class FaultInjectionTestFS : public FileSystemWrapper {
             DeleteThreadLocalErrorContext),
         injected_thread_local_metadata_write_error_(
             DeleteThreadLocalErrorContext),
+        inject_file_scope_on_wal_write_error_(false),
+        inject_write_faults_only_on_wal_(false),
         ingest_data_corruption_before_write_(false),
-        checksum_handoff_func_type_(kCRC32c) {}
-  virtual ~FaultInjectionTestFS() override { fs_error_.PermitUncheckedError(); }
+        checksum_handoff_func_type_(kCRC32c),
+        injected_error_log_(injected_error_log_path) {}
+  // No copying allowed
+  FaultInjectionTestFS(const FaultInjectionTestFS&) = delete;
+  FaultInjectionTestFS& operator=(const FaultInjectionTestFS&) = delete;
+  FaultInjectionTestFS(FaultInjectionTestFS&&) = delete;
+  FaultInjectionTestFS& operator=(FaultInjectionTestFS&&) = delete;
+  ~FaultInjectionTestFS() override { fs_error_.PermitUncheckedError(); }
 
   static const char* kClassName() { return "FaultInjectionTestFS"; }
   const char* Name() const override { return kClassName(); }
@@ -312,6 +525,10 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   IOStatus LinkFile(const std::string& src, const std::string& target,
                     const IOOptions& options, IODebugContext* dbg) override;
 
+  IOStatus SyncFile(const std::string& fname, const FileOptions& file_opts,
+                    const IOOptions& io_opts, bool use_fsync,
+                    IODebugContext* dbg) override;
+
   IOStatus NumFileLinks(const std::string& fname, const IOOptions& options,
                         uint64_t* count, IODebugContext* dbg) override;
 
@@ -327,12 +544,17 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   IOStatus GetFreeSpace(const std::string& path, const IOOptions& options,
                         uint64_t* disk_free, IODebugContext* dbg) override {
     IOStatus io_s;
-    if (!IsFilesystemActive() &&
-        fs_error_.subcode() == IOStatus::SubCode::kNoSpace) {
+    bool inactive_no_space = false;
+    {
+      MutexLock l(&mutex_);
+      inactive_no_space = !filesystem_active_ &&
+                          fs_error_.subcode() == IOStatus::SubCode::kNoSpace;
+    }
+    if (inactive_no_space) {
       *disk_free = 0;
     } else {
       io_s = MaybeInjectThreadLocalError(FaultInjectionIOType::kMetadataRead,
-                                         options);
+                                         options, "GetFreeSpace", path);
       if (io_s.ok()) {
         io_s = target()->GetFreeSpace(path, options, disk_free, dbg);
       }
@@ -355,6 +577,15 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   void WritableFileAppended(const FSFileState& state);
 
   void RandomRWFileClosed(const std::string& fname);
+
+  void WritableFileOpened(const std::string& fname,
+                          FileOpenContract open_contract);
+
+  IOStatus ValidateReadOpen(const std::string& fname, const char* op_name);
+
+  IOStatus ValidateWriteOpen(const std::string& fname, const char* op_name);
+
+  IOStatus ValidateReopenedWrite(const std::string& fname, const char* op_name);
 
   IOStatus DropUnsyncedFileData();
 
@@ -451,7 +682,10 @@ class FaultInjectionTestFS : public FileSystemWrapper {
 
   void AssertNoOpenFile() { assert(open_managed_files_.empty()); }
 
-  IOStatus GetError() { return fs_error_; }
+  IOStatus GetError() {
+    MutexLock l(&mutex_);
+    return fs_error_;
+  }
 
   void SetFileSystemIOError(IOStatus io_error) {
     MutexLock l(&mutex_);
@@ -545,8 +779,11 @@ class FaultInjectionTestFS : public FileSystemWrapper {
 
   IOStatus MaybeInjectThreadLocalError(
       FaultInjectionIOType type, const IOOptions& io_options,
-      const std::string& file_name = "", ErrorOperation op = kUnknown,
-      Slice* slice = nullptr, bool direct_io = false, char* scratch = nullptr,
+      const char* op_name, const std::string& file_name,
+      const InjectedErrorLog::TaggedEntryDetail& detail =
+          InjectedErrorLog::TaggedEntryDetail(),
+      ErrorOperation op = kUnknown, Slice* slice = nullptr,
+      bool direct_io = false, char* scratch = nullptr,
       bool need_count_increase = false, bool* fault_injected = nullptr);
 
   int GetAndResetInjectedThreadLocalErrorCount(FaultInjectionIOType type) {
@@ -569,6 +806,26 @@ class FaultInjectionTestFS : public FileSystemWrapper {
       const std::set<FileType>& types) {
     MutexLock l(&mutex_);
     file_types_excluded_from_write_fault_injection_ = types;
+  }
+
+  void SetFileTypesExcludedFromFaultInjection(const std::set<FileType>& types) {
+    MutexLock l(&mutex_);
+    file_types_excluded_from_fault_injection_ = types;
+  }
+
+  // Marks injected WAL write errors as file-scoped so stress tests can
+  // exercise recovery that replaces an unusable WAL handle. Other injected
+  // write errors keep the default file-system scope.
+  void SetInjectFileScopeOnWALWriteError(bool enabled) {
+    inject_file_scope_on_wal_write_error_.store(enabled,
+                                                std::memory_order_relaxed);
+  }
+
+  // Restricts write fault injection to parsed WAL file names. This keeps the
+  // recovery flush and MANIFEST writes healthy in the dedicated stress mode.
+  void SetInjectWriteFaultsOnlyOnWAL(bool enabled) {
+    MutexLock l(&mutex_);
+    inject_write_faults_only_on_wal_ = enabled;
   }
 
   void EnableThreadLocalErrorInjection(FaultInjectionIOType type) {
@@ -610,14 +867,38 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   void ReadUnsynced(const std::string& fname, uint64_t offset, size_t n,
                     Slice* result, char* scratch, int64_t* pos_at_last_sync);
 
+  // Flush recently injected errors to the configured binary log file and sync
+  // it to storage.
+  void FlushRecentInjectedErrors() const { injected_error_log_.Flush(); }
+
   inline static const std::string kInjected = "injected";
 
  private:
   inline static const std::string kFailedToWriteToWAL =
       "failed to write to WAL";
+
+  IOStatus ValidateNoReopenForWrite(const std::string& fname,
+                                    const char* op_name,
+                                    bool allow_missing_file);
+
+  inline static const std::string kInjectedReadError = "injected read error";
+  inline static const std::string kInjectedEmptyResult =
+      "injected empty result";
+  inline static const std::string kInjectedCorruptLastByte =
+      "injected corrupt last byte";
+  inline static const std::string kInjectedErrorResultMultiGetSingle =
+      "injected error result multiget single";
+  inline static const std::string kInjectedWriteError = "injected write error";
+  inline static const std::string kInjectedWriteErrorFailedToWriteToWAL =
+      "injected write error failed to write to WAL";
+  inline static const std::string kInjectedMetadataReadError =
+      "injected metadata read error";
+  inline static const std::string kInjectedMetadataWriteError =
+      "injected metadata write error";
   port::Mutex mutex_;
   std::map<std::string, FSFileState> db_file_state_;
-  std::set<std::string> open_managed_files_;
+  std::map<std::string, FileOpenContract> open_managed_files_;
+  std::map<std::string, FileOpenContract> file_open_contracts_;
   // directory -> (file name -> file contents to recover)
   // When data is recovered from unsyned parent directory, the files with
   // empty file contents to recover is deleted. Those with non-empty ones
@@ -658,6 +939,11 @@ class FaultInjectionTestFS : public FileSystemWrapper {
           frames(0),
           retryable(false),
           has_data_loss(false) {}
+    // No copying allowed
+    ErrorContext(const ErrorContext&) = delete;
+    ErrorContext& operator=(const ErrorContext&) = delete;
+    ErrorContext(ErrorContext&&) = delete;
+    ErrorContext& operator=(ErrorContext&&) = delete;
     ~ErrorContext() {
       if (callstack) {
         free(callstack);
@@ -665,17 +951,21 @@ class FaultInjectionTestFS : public FileSystemWrapper {
     }
   };
 
+  std::set<FileType> file_types_excluded_from_fault_injection_;
   std::set<FileType> file_types_excluded_from_write_fault_injection_;
   std::set<Env::IOActivity> io_activities_excluded_from_fault_injection;
   ThreadLocalPtr injected_thread_local_read_error_;
   ThreadLocalPtr injected_thread_local_write_error_;
   ThreadLocalPtr injected_thread_local_metadata_read_error_;
   ThreadLocalPtr injected_thread_local_metadata_write_error_;
+  std::atomic<bool> inject_file_scope_on_wal_write_error_;
+  bool inject_write_faults_only_on_wal_;
   bool ingest_data_corruption_before_write_;
   ChecksumType checksum_handoff_func_type_;
   bool fail_get_file_unique_id_ = false;
   bool fail_random_access_get_file_size_sst_ = false;
   bool fail_fs_get_file_size_sst_ = false;
+  InjectedErrorLog injected_error_log_;
 
   // Inject an error. For a READ operation, a status of IOError(), a
   // corruption in the contents of scratch, or truncation of slice
@@ -683,21 +973,39 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   // its always an IOError.
   // fault_injected returns whether a fault is injected. It is needed
   // because some fault is inected with IOStatus to be OK.
-  IOStatus MaybeInjectThreadLocalReadError(const IOOptions& io_options,
-                                           ErrorOperation op, Slice* slice,
-                                           bool direct_io, char* scratch,
-                                           bool need_count_increase,
-                                           bool* fault_injected);
+  IOStatus MaybeInjectThreadLocalReadError(
+      const IOOptions& io_options, const char* op_name,
+      const std::string& file_name,
+      const InjectedErrorLog::TaggedEntryDetail& detail, ErrorOperation op,
+      Slice* slice, bool direct_io, char* scratch, bool need_count_increase,
+      bool* fault_injected);
 
-  bool ShouldExcludeFromWriteFaultInjection(const std::string& file_name) {
+  bool ShouldExcludeFromFaultInjection(const std::string& file_name,
+                                       FaultInjectionIOType type) {
     MutexLock l(&mutex_);
     FileType file_type = kTempFile;
     uint64_t file_number = 0;
     if (!TryParseFileName(file_name, &file_number, &file_type)) {
-      return false;
+      return type == FaultInjectionIOType::kWrite &&
+             inject_write_faults_only_on_wal_;
     }
-    return file_types_excluded_from_write_fault_injection_.find(file_type) !=
-           file_types_excluded_from_write_fault_injection_.end();
+    if (file_types_excluded_from_fault_injection_.count(file_type) > 0) {
+      return true;
+    }
+    switch (type) {
+      case FaultInjectionIOType::kWrite:
+        if (inject_write_faults_only_on_wal_ &&
+            file_type != FileType::kWalFile) {
+          return true;
+        }
+        return file_types_excluded_from_write_fault_injection_.count(
+                   file_type) > 0;
+      case FaultInjectionIOType::kRead:
+      case FaultInjectionIOType::kMetadataRead:
+      case FaultInjectionIOType::kMetadataWrite:
+        return false;
+    }
+    return false;
   }
 
   // Extract number of type from file name. Return false if failing to fine
@@ -764,37 +1072,28 @@ class FaultInjectionTestFS : public FileSystemWrapper {
 
   std::string GetErrorMessage(FaultInjectionIOType type,
                               const std::string& file_name, ErrorOperation op) {
-    std::ostringstream msg;
-    msg << kInjected << " ";
     switch (type) {
       case FaultInjectionIOType::kRead:
-        msg << "read error";
-        break;
-      case FaultInjectionIOType::kWrite:
-        msg << "write error";
-        break;
-      case FaultInjectionIOType::kMetadataRead:
-        msg << "metadata read error";
-        break;
-      case FaultInjectionIOType::kMetadataWrite:
-        msg << "metadata write error";
-        break;
-      default:
-        assert(false);
-        break;
-    }
-
-    if (type == FaultInjectionIOType::kWrite &&
-        (op == ErrorOperation::kOpen || op == ErrorOperation::kAppend ||
-         op == ErrorOperation::kPositionedAppend)) {
-      FileType file_type = kTempFile;
-      uint64_t ignore = 0;
-      if (TryParseFileName(file_name, &ignore, &file_type) &&
-          file_type == FileType::kWalFile) {
-        msg << " " << kFailedToWriteToWAL;
+        return kInjectedReadError;
+      case FaultInjectionIOType::kWrite: {
+        if (op == ErrorOperation::kOpen || op == ErrorOperation::kAppend ||
+            op == ErrorOperation::kPositionedAppend) {
+          FileType file_type = kTempFile;
+          uint64_t ignore = 0;
+          if (TryParseFileName(file_name, &ignore, &file_type) &&
+              file_type == FileType::kWalFile) {
+            return kInjectedWriteErrorFailedToWriteToWAL;
+          }
+        }
+        return kInjectedWriteError;
       }
+      case FaultInjectionIOType::kMetadataRead:
+        return kInjectedMetadataReadError;
+      case FaultInjectionIOType::kMetadataWrite:
+        return kInjectedMetadataWriteError;
     }
-    return msg.str();
+    assert(false);
+    return kInjectedReadError;
   }
 };
 

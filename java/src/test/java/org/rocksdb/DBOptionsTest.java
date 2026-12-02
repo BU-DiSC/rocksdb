@@ -782,6 +782,15 @@ public class DBOptionsTest {
   }
 
   @Test
+  public void trackOptionsFileNumberInManifest() {
+    try (final DBOptions options = new DBOptions()) {
+      assertThat(options.trackOptionsFileNumberInManifest()).isFalse();
+      assertThat(options.setTrackOptionsFileNumberInManifest(true)).isEqualTo(options);
+      assertThat(options.trackOptionsFileNumberInManifest()).isTrue();
+    }
+  }
+
+  @Test
   public void logReadaheadSize() {
     try (final DBOptions options = new DBOptions()) {
       assertThat(options.logReadaheadSize()).isEqualTo(0);
@@ -827,15 +836,6 @@ public class DBOptionsTest {
       final long size = 1024 * 1024 * 1024 * 10L;
       assertThat(options.setMaxWriteBatchGroupSizeBytes(size)).isEqualTo(options);
       assertThat(options.maxWriteBatchGroupSizeBytes()).isEqualTo(size);
-    }
-  }
-
-  @Test
-  public void skipCheckingSstFileSizesOnDbOpen() {
-    try (final DBOptions options = new DBOptions()) {
-      assertThat(options.skipCheckingSstFileSizesOnDbOpen()).isEqualTo(false);
-      assertThat(options.setSkipCheckingSstFileSizesOnDbOpen(true)).isEqualTo(options);
-      assertThat(options.skipCheckingSstFileSizesOnDbOpen()).isEqualTo(true);
     }
   }
 

@@ -233,8 +233,8 @@ TEST(HashTest, Hash64SmallValueSchema) {
             uint64_t{10551812464348219044u});
 }
 
-std::string Hash64TestDescriptor(const char *repeat, size_t limit) {
-  const char *mod61_encode =
+std::string Hash64TestDescriptor(const char* repeat, size_t limit) {
+  const char* mod61_encode =
       "abcdefghijklmnopqrstuvwxyz123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
   std::string input;
@@ -303,7 +303,8 @@ TEST(HashTest, Hash128Misc) {
       EXPECT_EQ(here, Hash128(str.data(), size));
       EXPECT_EQ(here, GetSliceHash128(Slice(str.data(), size)));
       {
-        uint64_t hi, lo;
+        uint64_t hi;
+        uint64_t lo;
         Hash2x64(str.data(), size, &hi, &lo);
         EXPECT_EQ(Lower64of128(here), lo);
         EXPECT_EQ(Upper64of128(here), hi);
@@ -311,11 +312,13 @@ TEST(HashTest, Hash128Misc) {
       if (size == 16) {
         const uint64_t in_hi = DecodeFixed64(str.data() + 8);
         const uint64_t in_lo = DecodeFixed64(str.data());
-        uint64_t hi, lo;
+        uint64_t hi;
+        uint64_t lo;
         BijectiveHash2x64(in_hi, in_lo, &hi, &lo);
         EXPECT_EQ(Lower64of128(here), lo);
         EXPECT_EQ(Upper64of128(here), hi);
-        uint64_t un_hi, un_lo;
+        uint64_t un_hi;
+        uint64_t un_lo;
         BijectiveUnhash2x64(hi, lo, &un_hi, &un_lo);
         EXPECT_EQ(in_lo, un_lo);
         EXPECT_EQ(in_hi, un_hi);
@@ -333,7 +336,8 @@ TEST(HashTest, Hash128Misc) {
         EXPECT_NE(here, seeded);
         // Must match seeded Hash2x64
         {
-          uint64_t hi, lo;
+          uint64_t hi;
+          uint64_t lo;
           Hash2x64(str.data(), size, var_seed, &hi, &lo);
           EXPECT_EQ(Lower64of128(seeded), lo);
           EXPECT_EQ(Upper64of128(seeded), hi);
@@ -341,11 +345,13 @@ TEST(HashTest, Hash128Misc) {
         if (size == 16) {
           const uint64_t in_hi = DecodeFixed64(str.data() + 8);
           const uint64_t in_lo = DecodeFixed64(str.data());
-          uint64_t hi, lo;
+          uint64_t hi;
+          uint64_t lo;
           BijectiveHash2x64(in_hi, in_lo, var_seed, &hi, &lo);
           EXPECT_EQ(Lower64of128(seeded), lo);
           EXPECT_EQ(Upper64of128(seeded), hi);
-          uint64_t un_hi, un_lo;
+          uint64_t un_hi;
+          uint64_t un_lo;
           BijectiveUnhash2x64(hi, lo, var_seed, &un_hi, &un_lo);
           EXPECT_EQ(in_lo, un_lo);
           EXPECT_EQ(in_hi, un_hi);
@@ -388,8 +394,8 @@ TEST(HashTest, Hash128Trivial) {
   }
 }
 
-std::string Hash128TestDescriptor(const char *repeat, size_t limit) {
-  const char *mod61_encode =
+std::string Hash128TestDescriptor(const char* repeat, size_t limit) {
+  const char* mod61_encode =
       "abcdefghijklmnopqrstuvwxyz123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
   std::string input;
@@ -615,6 +621,13 @@ static void test_BitOps() {
 
     // BottomNBits
     {
+      // build the mask the extremely slow way
+      T bottom_n_mask = 0x00;
+      for (int j = 0; j < i; j++) {
+        bottom_n_mask <<= 1;
+        bottom_n_mask |= 0x1;
+      }
+
       // An essentially full length value
       T x = everyOtherBit;
       if (i > 2) {
@@ -623,6 +636,11 @@ static void test_BitOps() {
       }
       auto a = BottomNBits(x, i);
       auto b = BottomNBits(~x, i);
+
+      // check that a and b match the expected values
+      EXPECT_EQ(a, x & bottom_n_mask);
+      EXPECT_EQ(b, (~x) & bottom_n_mask);
+
       EXPECT_EQ(x | a, x);
       EXPECT_EQ(a | b, vm1);
       EXPECT_EQ(a & b, T{0});
@@ -838,7 +856,7 @@ TEST(MathTest, Math128) {
 }
 
 TEST(MathTest, Coding128) {
-  const char *in = "_1234567890123456";
+  const char* in = "_1234567890123456";
   // Note: in + 1 is likely unaligned
   Unsigned128 decoded = DecodeFixed128(in + 1);
   EXPECT_EQ(Lower64of128(decoded), 0x3837363534333231U);
@@ -851,7 +869,7 @@ TEST(MathTest, Coding128) {
 }
 
 TEST(MathTest, CodingGeneric) {
-  const char *in = "_1234567890123456";
+  const char* in = "_1234567890123456";
   // Decode
   // Note: in + 1 is likely unaligned
   Unsigned128 decoded128 = DecodeFixedGeneric<Unsigned128>(in + 1);
@@ -887,7 +905,7 @@ TEST(MathTest, CodingGeneric) {
   EXPECT_EQ(std::string("_12"), std::string(out));
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   fprintf(stderr, "NPHash64 id: %x\n",
           static_cast<int>(ROCKSDB_NAMESPACE::GetSliceNPHash64("RocksDB")));
   ROCKSDB_NAMESPACE::port::InstallStackTraceHandler();

@@ -17,140 +17,18 @@
 #include <vector>
 
 #include "monitoring/perf_context_imp.h"
+#include "port/likely.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/comparator.h"
 #include "table/block_based/block_prefix_index.h"
+#include "table/block_based/block_util.h"
 #include "table/block_based/data_block_footer.h"
 #include "table/format.h"
 #include "util/coding.h"
+#include "util/math.h"
 
 namespace ROCKSDB_NAMESPACE {
-
-// Helper routine: decode the next block entry starting at "p",
-// storing the number of shared key bytes, non_shared key bytes,
-// and the length of the value in "*shared", "*non_shared", and
-// "*value_length", respectively.  Will not dereference past "limit".
-//
-// If any errors are detected, returns nullptr.  Otherwise, returns a
-// pointer to the key delta (just past the three decoded values).
-struct DecodeEntry {
-  inline const char* operator()(const char* p, const char* limit,
-                                uint32_t* shared, uint32_t* non_shared,
-                                uint32_t* value_length) {
-    // We need 2 bytes for shared and non_shared size. We also need one more
-    // byte either for value size or the actual value in case of value delta
-    // encoding.
-    assert(limit - p >= 3);
-    *shared = reinterpret_cast<const unsigned char*>(p)[0];
-    *non_shared = reinterpret_cast<const unsigned char*>(p)[1];
-    *value_length = reinterpret_cast<const unsigned char*>(p)[2];
-    if ((*shared | *non_shared | *value_length) < 128) {
-      // Fast path: all three values are encoded in one byte each
-      p += 3;
-    } else {
-      if ((p = GetVarint32Ptr(p, limit, shared)) == nullptr) {
-        return nullptr;
-      }
-      if ((p = GetVarint32Ptr(p, limit, non_shared)) == nullptr) {
-        return nullptr;
-      }
-      if ((p = GetVarint32Ptr(p, limit, value_length)) == nullptr) {
-        return nullptr;
-      }
-    }
-
-    // Using an assert in place of "return null" since we should not pay the
-    // cost of checking for corruption on every single key decoding
-    assert(!(static_cast<uint32_t>(limit - p) < (*non_shared + *value_length)));
-    return p;
-  }
-};
-
-// Helper routine: similar to DecodeEntry but does not have assertions.
-// Instead, returns nullptr so that caller can detect and report failure.
-struct CheckAndDecodeEntry {
-  inline const char* operator()(const char* p, const char* limit,
-                                uint32_t* shared, uint32_t* non_shared,
-                                uint32_t* value_length) {
-    // We need 2 bytes for shared and non_shared size. We also need one more
-    // byte either for value size or the actual value in case of value delta
-    // encoding.
-    if (limit - p < 3) {
-      return nullptr;
-    }
-    *shared = reinterpret_cast<const unsigned char*>(p)[0];
-    *non_shared = reinterpret_cast<const unsigned char*>(p)[1];
-    *value_length = reinterpret_cast<const unsigned char*>(p)[2];
-    if ((*shared | *non_shared | *value_length) < 128) {
-      // Fast path: all three values are encoded in one byte each
-      p += 3;
-    } else {
-      if ((p = GetVarint32Ptr(p, limit, shared)) == nullptr) {
-        return nullptr;
-      }
-      if ((p = GetVarint32Ptr(p, limit, non_shared)) == nullptr) {
-        return nullptr;
-      }
-      if ((p = GetVarint32Ptr(p, limit, value_length)) == nullptr) {
-        return nullptr;
-      }
-    }
-
-    if (static_cast<uint32_t>(limit - p) < (*non_shared + *value_length)) {
-      return nullptr;
-    }
-    return p;
-  }
-};
-
-struct DecodeKey {
-  inline const char* operator()(const char* p, const char* limit,
-                                uint32_t* shared, uint32_t* non_shared) {
-    uint32_t value_length;
-    return DecodeEntry()(p, limit, shared, non_shared, &value_length);
-  }
-};
-
-// In format_version 4, which is used by index blocks, the value size is not
-// encoded before the entry, as the value is known to be the handle with the
-// known size.
-struct DecodeKeyV4 {
-  inline const char* operator()(const char* p, const char* limit,
-                                uint32_t* shared, uint32_t* non_shared) {
-    // We need 2 bytes for shared and non_shared size. We also need one more
-    // byte either for value size or the actual value in case of value delta
-    // encoding.
-    if (limit - p < 3) {
-      return nullptr;
-    }
-    *shared = reinterpret_cast<const unsigned char*>(p)[0];
-    *non_shared = reinterpret_cast<const unsigned char*>(p)[1];
-    if ((*shared | *non_shared) < 128) {
-      // Fast path: all three values are encoded in one byte each
-      p += 2;
-    } else {
-      if ((p = GetVarint32Ptr(p, limit, shared)) == nullptr) {
-        return nullptr;
-      }
-      if ((p = GetVarint32Ptr(p, limit, non_shared)) == nullptr) {
-        return nullptr;
-      }
-    }
-    return p;
-  }
-};
-
-struct DecodeEntryV4 {
-  inline const char* operator()(const char* p, const char* limit,
-                                uint32_t* shared, uint32_t* non_shared,
-                                uint32_t* value_length) {
-    assert(value_length);
-
-    *value_length = 0;
-    return DecodeKeyV4()(p, limit, shared, non_shared);
-  }
-};
 
 void DataBlockIter::NextImpl() {
 #ifndef NDEBUG
@@ -160,28 +38,24 @@ void DataBlockIter::NextImpl() {
 #endif
   bool is_shared = false;
   ParseNextDataKey(&is_shared);
-  ++cur_entry_idx_;
 }
 
 void MetaBlockIter::NextImpl() {
   bool is_shared = false;
-  ParseNextKey<CheckAndDecodeEntry>(&is_shared);
-  ++cur_entry_idx_;
+  ParseNextKey<DecodeEntry>(&is_shared);
 }
 
-void IndexBlockIter::NextImpl() {
-  ParseNextIndexKey();
-  ++cur_entry_idx_;
-}
+void IndexBlockIter::NextImpl() { ParseNextIndexKey(); }
 
 void IndexBlockIter::PrevImpl() {
   assert(Valid());
   // Scan backwards to a restart point before current_
   const uint32_t original = current_;
+  const auto prev_entry_idx = cur_entry_idx_ - 1;
   while (GetRestartPoint(restart_index_) >= original) {
     if (restart_index_ == 0) {
       // No more entries
-      current_ = restarts_;
+      current_ = GetKeysEndOffset();
       restart_index_ = num_restarts_;
       return;
     }
@@ -191,17 +65,18 @@ void IndexBlockIter::PrevImpl() {
   // Loop until end of current entry hits the start of original entry
   while (ParseNextIndexKey() && NextEntryOffset() < original) {
   }
-  --cur_entry_idx_;
+  cur_entry_idx_ = prev_entry_idx;
 }
 
 void MetaBlockIter::PrevImpl() {
   assert(Valid());
   // Scan backwards to a restart point before current_
   const uint32_t original = current_;
+  const auto prev_entry_idx = cur_entry_idx_ - 1;
   while (GetRestartPoint(restart_index_) >= original) {
     if (restart_index_ == 0) {
       // No more entries
-      current_ = restarts_;
+      current_ = GetKeysEndOffset();
       restart_index_ = num_restarts_;
       return;
     }
@@ -210,19 +85,19 @@ void MetaBlockIter::PrevImpl() {
   SeekToRestartPoint(restart_index_);
   bool is_shared = false;
   // Loop until end of current entry hits the start of original entry
-  while (ParseNextKey<CheckAndDecodeEntry>(&is_shared) &&
+  while (ParseNextKey<DecodeEntry>(&is_shared) &&
          NextEntryOffset() < original) {
   }
-  --cur_entry_idx_;
+  cur_entry_idx_ = prev_entry_idx;
 }
 
 // Similar to IndexBlockIter::PrevImpl but also caches the prev entries
 void DataBlockIter::PrevImpl() {
   assert(Valid());
 
+  const auto prev_entry_idx = cur_entry_idx_ - 1;
   assert(prev_entries_idx_ == -1 ||
          static_cast<size_t>(prev_entries_idx_) < prev_entries_.size());
-  --cur_entry_idx_;
   // Check if we can use cached prev_entries_
   if (prev_entries_idx_ > 0 &&
       prev_entries_[prev_entries_idx_].offset == current_) {
@@ -252,7 +127,9 @@ void DataBlockIter::PrevImpl() {
     // (i.e., keys in it are not actually pinned).
     raw_key_.SetKey(current_key, raw_key_cached /* copy */);
     value_ = current_prev_entry.value;
-
+    // Set entry_ using stored entry_size for NextEntryOffset() to work
+    entry_ = Slice(data_ + current_, current_prev_entry.entry_size);
+    cur_entry_idx_ = prev_entry_idx;
     return;
   }
 
@@ -266,15 +143,15 @@ void DataBlockIter::PrevImpl() {
   while (GetRestartPoint(restart_index_) >= original) {
     if (restart_index_ == 0) {
       // No more entries
-      current_ = restarts_;
+      current_ = GetKeysEndOffset();
       restart_index_ = num_restarts_;
+      cur_entry_idx_ = prev_entry_idx;
       return;
     }
     restart_index_--;
   }
 
   SeekToRestartPoint(restart_index_);
-
   do {
     bool is_shared = false;
     if (!ParseNextDataKey(&is_shared)) {
@@ -284,19 +161,22 @@ void DataBlockIter::PrevImpl() {
 
     if (raw_key_.IsKeyPinned()) {
       // The key is not delta encoded
-      prev_entries_.emplace_back(current_, current_key.data(), 0,
-                                 current_key.size(), value());
+      prev_entries_.emplace_back(current_, static_cast<uint32_t>(entry_.size()),
+                                 current_key.data(), 0, current_key.size(),
+                                 value());
     } else {
       // The key is delta encoded, cache decoded key in buffer
       size_t new_key_offset = prev_entries_keys_buff_.size();
       prev_entries_keys_buff_.append(current_key.data(), current_key.size());
 
-      prev_entries_.emplace_back(current_, nullptr, new_key_offset,
-                                 current_key.size(), value());
+      prev_entries_.emplace_back(current_, static_cast<uint32_t>(entry_.size()),
+                                 nullptr, new_key_offset, current_key.size(),
+                                 value());
     }
     // Loop until end of current entry hits the start of original entry
   } while (NextEntryOffset() < original);
   prev_entries_idx_ = static_cast<int32_t>(prev_entries_.size()) - 1;
+  cur_entry_idx_ = prev_entry_idx;
 }
 
 void DataBlockIter::SeekImpl(const Slice& target) {
@@ -305,9 +185,42 @@ void DataBlockIter::SeekImpl(const Slice& target) {
   if (data_ == nullptr) {  // Not init yet
     return;
   }
+  if (has_common_prefix()) {
+    const Comparator* ucmp = icmp_.user_comparator();
+    if (ucmp == BytewiseComparator() || ucmp == ReverseBytewiseComparator()) {
+      // Bytewise: strip the block's common prefix from the target once and
+      // compare shortened suffixes (no per-probe key materialization).
+      Slice target_suffix;
+      bool before_all = false;
+      if (StripSeekTargetPrefix(target, &target_suffix, &before_all)) {
+        uint32_t index = 0;
+        bool skip_linear_scan = false;
+        if (!BinarySeekSuffix<DecodeKey>(target_suffix, &index,
+                                         &skip_linear_scan)) {
+          return;
+        }
+        FindKeyAfterBinarySeekSuffix(target_suffix, index, skip_linear_scan);
+      } else if (before_all) {
+        // Target sorts before all keys in the block: position at the first key.
+        SeekToRestartPoint(0);
+        NextImpl();
+      } else {
+        // Target sorts after all keys in the block: no key is >= target.
+        current_ = GetKeysEndOffset();
+        restart_index_ = num_restarts_;
+      }
+      return;
+    }
+    // Non-(reverse-)bytewise comparator (optimize_key_common_prefix=kEnabled):
+    // the suffix-seek shortcut is not order-preserving, so fall through to the
+    // standard binary search below, which reconstructs each probed restart key
+    // (see BinarySeekRestartPointIndex) and compares full keys with the real
+    // comparator; the linear scan reconstructs via ParseNextKey.
+  }
   uint32_t index = 0;
   bool skip_linear_scan = false;
-  bool ok = BinarySeek<DecodeKey>(seek_key, &index, &skip_linear_scan);
+  bool ok = BinarySeekRestartPointIndex<DecodeKey>(seek_key, &index,
+                                                   &skip_linear_scan);
 
   if (!ok) {
     return;
@@ -323,7 +236,8 @@ void MetaBlockIter::SeekImpl(const Slice& target) {
   }
   uint32_t index = 0;
   bool skip_linear_scan = false;
-  bool ok = BinarySeek<DecodeKey>(seek_key, &index, &skip_linear_scan);
+  bool ok = BinarySeekRestartPointIndex<DecodeKey>(seek_key, &index,
+                                                   &skip_linear_scan);
 
   if (!ok) {
     return;
@@ -393,15 +307,12 @@ bool DataBlockIter::SeekForGetImpl(const Slice& target) {
   assert(restart_index < num_restarts_);
   SeekToRestartPoint(restart_index);
   current_ = GetRestartPoint(restart_index);
-  cur_entry_idx_ =
-      static_cast<int32_t>(restart_index * block_restart_interval_) - 1;
 
-  uint32_t limit = restarts_;
+  uint32_t limit = GetKeysEndOffset();
   if (restart_index + 1 < num_restarts_) {
     limit = GetRestartPoint(restart_index + 1);
   }
   while (current_ < limit) {
-    ++cur_entry_idx_;
     bool shared;
     // Here we only linear seek the target key inside the restart interval.
     // If a key does not exist inside a restart interval, we avoid
@@ -440,8 +351,8 @@ bool DataBlockIter::SeekForGetImpl(const Slice& target) {
     return true;
   }
 
-  if (icmp_->user_comparator()->Compare(raw_key_.GetUserKey(),
-                                        target_user_key) != 0) {
+  if (icmp_.user_comparator()->Compare(raw_key_.GetUserKey(),
+                                       target_user_key) != 0) {
     // the key is not in this block and cannot be at the next block either.
     return false;
   }
@@ -488,16 +399,53 @@ void IndexBlockIter::SeekImpl(const Slice& target) {
       // This is to let the caller to distinguish between non-existing prefix,
       // and when key is larger than the last key, which both set Valid() to
       // false.
-      current_ = restarts_;
+      current_ = GetKeysEndOffset();
       status_ = Status::NotFound();
     }
     // restart interval must be one when hash search is enabled so the binary
     // search simply lands at the right place.
     skip_linear_scan = true;
-  } else if (value_delta_encoded_) {
-    ok = BinarySeek<DecodeKeyV4>(seek_key, &index, &skip_linear_scan);
+  } else if (has_common_prefix() &&
+             (icmp_.user_comparator() == BytewiseComparator() ||
+              icmp_.user_comparator() == ReverseBytewiseComparator())) {
+    // Stripped index block (format_version >= 8), (reverse-)bytewise: use the
+    // binary suffix-seek path. It reads the identical on-disk format and is
+    // correct for every index_search_type_, so interpolation on a stripped
+    // block falls back to binary here (its suffix-aware optimization is
+    // deferred; see plan Phase 3). Non-(reverse-)bytewise stripped blocks
+    // (optimize_key_common_prefix=kEnabled) fall through to the standard binary
+    // search below, which reconstructs each probed restart key. Hash
+    // (prefix_index_) is handled above and reconstructs in CompareBlockKey.
+    Slice target_suffix;
+    bool before_all = false;
+    if (StripSeekTargetPrefix(seek_key, &target_suffix, &before_all)) {
+      bool sok = value_delta_encoded_
+                     ? BinarySeekSuffix<DecodeKeyV4>(target_suffix, &index,
+                                                     &skip_linear_scan)
+                     : BinarySeekSuffix<DecodeKey>(target_suffix, &index,
+                                                   &skip_linear_scan);
+      if (!sok) {
+        return;
+      }
+      FindKeyAfterBinarySeekSuffix(target_suffix, index, skip_linear_scan);
+    } else if (before_all) {
+      // Target sorts before all keys: position at the first key.
+      SeekToRestartPoint(0);
+      ParseNextIndexKey();
+    } else {
+      // Target sorts after all keys: no key is >= target.
+      current_ = GetKeysEndOffset();
+      restart_index_ = num_restarts_;
+    }
+    return;
   } else {
-    ok = BinarySeek<DecodeKey>(seek_key, &index, &skip_linear_scan);
+    if (value_delta_encoded_) {
+      ok = FindRestartPointForSeek<DecodeKeyV4>(seek_key, &index,
+                                                &skip_linear_scan);
+    } else {
+      ok = FindRestartPointForSeek<DecodeKey>(seek_key, &index,
+                                              &skip_linear_scan);
+    }
   }
 
   if (!ok) {
@@ -506,21 +454,69 @@ void IndexBlockIter::SeekImpl(const Slice& target) {
   FindKeyAfterBinarySeek(seek_key, index, skip_linear_scan);
 }
 
+template <typename DecodeKeyFunc>
+bool IndexBlockIter::FindRestartPointForSeek(const Slice& seek_key,
+                                             uint32_t* index,
+                                             bool* skip_linear_scan) {
+  if (index_search_type_ == BlockBasedTableOptions::kBinary) {
+    return BinarySeekRestartPointIndex<DecodeKeyFunc>(seek_key, index,
+                                                      skip_linear_scan);
+  }
+  return InterpolationSeekRestartPointIndex<DecodeKeyFunc>(seek_key, index,
+                                                           skip_linear_scan);
+}
+
 void DataBlockIter::SeekForPrevImpl(const Slice& target) {
   PERF_TIMER_GUARD(block_seek_nanos);
   Slice seek_key = target;
   if (data_ == nullptr) {  // Not init yet
     return;
   }
+  if (has_common_prefix()) {
+    const Comparator* ucmp = icmp_.user_comparator();
+    if (ucmp == BytewiseComparator() || ucmp == ReverseBytewiseComparator()) {
+      Slice target_suffix;
+      bool before_all = false;
+      if (StripSeekTargetPrefix(target, &target_suffix, &before_all)) {
+        uint32_t index = 0;
+        bool skip_linear_scan = false;
+        if (!BinarySeekSuffix<DecodeKey>(target_suffix, &index,
+                                         &skip_linear_scan)) {
+          return;
+        }
+        FindKeyAfterBinarySeekSuffix(target_suffix, index, skip_linear_scan);
+        if (!Valid()) {
+          if (status_.ok()) {
+            SeekToLastImpl();
+          }
+        } else {
+          while (Valid() && CompareCurrentKeySuffix(target_suffix) > 0) {
+            PrevImpl();
+          }
+        }
+      } else if (before_all) {
+        // Target sorts before all keys: no key is <= target.
+        current_ = GetKeysEndOffset();
+        restart_index_ = num_restarts_;
+      } else {
+        // Target sorts after all keys: the last key is <= target.
+        SeekToLastImpl();
+      }
+      return;
+    }
+    // Non-(reverse-)bytewise comparator (optimize_key_common_prefix=kEnabled):
+    // fall through to the standard binary search below, which reconstructs each
+    // probed restart key and compares full keys with the real comparator.
+  }
   uint32_t index = 0;
   bool skip_linear_scan = false;
-  bool ok = BinarySeek<DecodeKey>(seek_key, &index, &skip_linear_scan);
+  bool ok = BinarySeekRestartPointIndex<DecodeKey>(seek_key, &index,
+                                                   &skip_linear_scan);
 
   if (!ok) {
     return;
   }
   FindKeyAfterBinarySeek(seek_key, index, skip_linear_scan);
-
   if (!Valid()) {
     if (status_.ok()) {
       SeekToLastImpl();
@@ -540,7 +536,8 @@ void MetaBlockIter::SeekForPrevImpl(const Slice& target) {
   }
   uint32_t index = 0;
   bool skip_linear_scan = false;
-  bool ok = BinarySeek<DecodeKey>(seek_key, &index, &skip_linear_scan);
+  bool ok = BinarySeekRestartPointIndex<DecodeKey>(seek_key, &index,
+                                                   &skip_linear_scan);
 
   if (!ok) {
     return;
@@ -565,7 +562,6 @@ void DataBlockIter::SeekToFirstImpl() {
   SeekToRestartPoint(0);
   bool is_shared = false;
   ParseNextDataKey(&is_shared);
-  cur_entry_idx_ = 0;
 }
 
 void MetaBlockIter::SeekToFirstImpl() {
@@ -574,8 +570,7 @@ void MetaBlockIter::SeekToFirstImpl() {
   }
   SeekToRestartPoint(0);
   bool is_shared = false;
-  ParseNextKey<CheckAndDecodeEntry>(&is_shared);
-  cur_entry_idx_ = 0;
+  ParseNextKey<DecodeEntry>(&is_shared);
 }
 
 void IndexBlockIter::SeekToFirstImpl() {
@@ -590,7 +585,6 @@ void IndexBlockIter::SeekToFirstImpl() {
   status_ = Status::OK();
   SeekToRestartPoint(0);
   ParseNextIndexKey();
-  cur_entry_idx_ = 0;
 }
 
 void DataBlockIter::SeekToLastImpl() {
@@ -599,10 +593,10 @@ void DataBlockIter::SeekToLastImpl() {
   }
   SeekToRestartPoint(num_restarts_ - 1);
   bool is_shared = false;
-  cur_entry_idx_ = (num_restarts_ - 1) * block_restart_interval_;
-  while (ParseNextDataKey(&is_shared) && NextEntryOffset() < restarts_) {
+
+  while (ParseNextDataKey(&is_shared) &&
+         NextEntryOffset() < GetKeysEndOffset()) {
     // Keep skipping
-    ++cur_entry_idx_;
   }
 }
 
@@ -613,12 +607,9 @@ void MetaBlockIter::SeekToLastImpl() {
   SeekToRestartPoint(num_restarts_ - 1);
   bool is_shared = false;
   assert(num_restarts_ >= 1);
-  cur_entry_idx_ =
-      static_cast<int32_t>((num_restarts_ - 1) * block_restart_interval_);
-  while (ParseNextKey<CheckAndDecodeEntry>(&is_shared) &&
-         NextEntryOffset() < restarts_) {
+  while (ParseNextKey<DecodeEntry>(&is_shared) &&
+         NextEntryOffset() < GetKeysEndOffset()) {
     // Will probably never reach here since restart_interval is always 1
-    ++cur_entry_idx_;
   }
 }
 
@@ -628,9 +619,7 @@ void IndexBlockIter::SeekToLastImpl() {
   }
   status_ = Status::OK();
   SeekToRestartPoint(num_restarts_ - 1);
-  cur_entry_idx_ = (num_restarts_ - 1) * block_restart_interval_;
-  while (ParseNextIndexKey() && NextEntryOffset() < restarts_) {
-    ++cur_entry_idx_;
+  while (ParseNextIndexKey() && NextEntryOffset() < GetKeysEndOffset()) {
   }
 }
 
@@ -638,28 +627,63 @@ template <class TValue>
 template <typename DecodeEntryFunc>
 bool BlockIter<TValue>::ParseNextKey(bool* is_shared) {
   current_ = NextEntryOffset();
+  ++cur_entry_idx_;
   const char* p = data_ + current_;
-  const char* limit = data_ + restarts_;  // Restarts come right after data
+  const char* key_limit = data_ + GetKeysEndOffset();
 
-  if (p >= limit) {
+  if (p >= key_limit) {
     // No more entries to return.  Mark as invalid.
-    current_ = restarts_;
+    current_ = GetKeysEndOffset();
     restart_index_ = num_restarts_;
     return false;
   }
+
   // Decode next entry
-  uint32_t shared, non_shared, value_length;
-  p = DecodeEntryFunc()(p, limit, &shared, &non_shared, &value_length);
-  if (p == nullptr || raw_key_.Size() < shared) {
+  uint32_t shared;
+  uint32_t non_shared;
+  uint32_t value_length;
+  uint32_t value_offset = 0;
+
+  assert(cur_entry_idx_ >= 0);
+  assert(values_section_ == nullptr || block_restart_interval_ > 0);
+  bool value_offset_encoded =
+      values_section_ && cur_entry_idx_ % block_restart_interval_ == 0;
+
+  auto p_old = p;
+  p = DecodeEntryFunc()(p, key_limit, &shared, &non_shared, &value_length,
+                        value_offset_encoded ? &value_offset : nullptr);
+
+  if (UNLIKELY(p == nullptr || raw_key_.Size() < shared)) {
     CorruptionError();
     return false;
   } else {
+    const uint64_t entry_length =
+        static_cast<uint64_t>(non_shared) +
+        (values_section_ == nullptr ? value_length : 0);
+    if (UNLIKELY(entry_length > static_cast<uint64_t>(key_limit - p))) {
+      CorruptionError();
+      return false;
+    }
+
+    if (UNLIKELY(values_section_ != nullptr && value_offset_encoded &&
+                 shared != 0)) {
+      CorruptionError();
+      return false;
+    }
+    entry_ = Slice(p_old, p - p_old + non_shared);
     if (shared == 0) {
       *is_shared = false;
-      // If this key doesn't share any bytes with prev key, and no min timestamp
-      // needs to be padded to the key, then we don't need to decode it and
-      // can use its address in the block directly (no copy).
-      UpdateRawKeyAndMaybePadMinTimestamp(Slice(p, non_shared));
+      if (has_common_prefix()) {
+        // Restart-point key stored with the block's common user-key prefix
+        // removed; reconstruct the full key by prepending it. (UDT stripping is
+        // disabled when this feature is active, so no min-timestamp padding.)
+        raw_key_.SetKeyPrependingPrefix(common_prefix(), Slice(p, non_shared));
+      } else {
+        // If this key doesn't share any bytes with prev key, and no min
+        // timestamp needs to be padded to the key, then we don't need to decode
+        // it and can use its address in the block directly (no copy).
+        UpdateRawKeyAndMaybePadMinTimestamp(Slice(p, non_shared));
+      }
     } else {
       // This key share `shared` bytes with prev key, we need to decode it
       *is_shared = true;
@@ -673,15 +697,44 @@ bool BlockIter<TValue>::ParseNextKey(bool* is_shared) {
         raw_key_.TrimAppend(shared, p, non_shared);
       }
     }
-    value_ = Slice(p + non_shared, value_length);
+
     if (shared == 0) {
       while (restart_index_ + 1 < num_restarts_ &&
              GetRestartPoint(restart_index_ + 1) < current_) {
         ++restart_index_;
       }
     }
-    // else we are in the middle of a restart interval and the restart_index_
-    // thus has not changed
+
+    if (values_section_) {
+      const char* values_end = data_ + restarts_;
+      if (value_offset_encoded) {
+        // Restart point, derive from offset
+        const size_t values_size =
+            static_cast<size_t>(values_end - values_section_);
+        if (UNLIKELY(value_offset > values_size ||
+                     value_length > values_size - value_offset)) {
+          CorruptionError();
+          return false;
+        }
+        value_ = Slice(values_section_ + value_offset, value_length);
+      } else {
+        // Non-restart point, derive from previous value
+        assert(value_.data() >= values_section_);
+        const char* value_start = value_.data() + value_.size();
+        if (UNLIKELY(value_start > values_end ||
+                     value_length >
+                         static_cast<size_t>(values_end - value_start))) {
+          CorruptionError();
+          return false;
+        }
+        value_ = Slice(value_start, value_length);
+      }
+    } else {
+      value_ = Slice(entry_.data() + entry_.size(), value_length);
+      // extend entry slice to contain value as well
+      entry_ = Slice(entry_.data(), entry_.size() + value_.size());
+    }
+    assert((value_.data() + value_.size()) <= data_ + restarts_);
     return true;
   }
 }
@@ -704,6 +757,7 @@ bool DataBlockIter::ParseNextDataKey(bool* is_shared) {
              value_type == ValueType::kTypeDeletion ||
              value_type == ValueType::kTypeDeletionWithTimestamp ||
              value_type == ValueType::kTypeRangeDeletion ||
+             value_type == ValueType::kTypeBlobIndex ||
              value_type == ValueType::kTypeWideColumnEntity);
       assert(seqno == 0);
     }
@@ -741,11 +795,18 @@ bool IndexBlockIter::ParseNextIndexKey() {
 void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
   Slice v(value_.data(), data_ + restarts_ - value_.data());
   // Delta encoding is used if `shared` != 0.
+  assert(!value_delta_encoded_ || value_.size() == 0);
   Status decode_s __attribute__((__unused__)) = decoded_value_.DecodeFrom(
       &v, have_first_key_,
-      (value_delta_encoded_ && is_shared) ? &decoded_value_.handle : nullptr);
+      (value_delta_encoded_ && is_shared) ? &decoded_value_.handle : nullptr,
+      value_delta_escape_);
   assert(decode_s.ok());
   value_ = Slice(value_.data(), v.data() - value_.data());
+  if (!values_section_ && value_delta_encoded_) {
+    assert(entry_.data() + entry_.size() == value_.data());
+    // values are inlined in the entry, so need to set next offset accordingly
+    entry_ = Slice(entry_.data(), entry_.size() + value_.size());
+  }
 
   if (global_seqno_state_ != nullptr) {
     // Overwrite sequence number the same way as in DataBlockIter.
@@ -761,6 +822,7 @@ void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
            value_type == ValueType::kTypeMerge ||
            value_type == ValueType::kTypeDeletion ||
            value_type == ValueType::kTypeRangeDeletion ||
+           value_type == ValueType::kTypeBlobIndex ||
            value_type == ValueType::kTypeWideColumnEntity);
 
     first_internal_key.UpdateInternalKey(global_seqno_state_->global_seqno,
@@ -783,8 +845,8 @@ void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
   // to follow it up with NextImpl() to position the iterator at the restart
   // key.
   SeekToRestartPoint(index);
-  cur_entry_idx_ = static_cast<int32_t>(index * block_restart_interval_) - 1;
   NextImpl();
+  assert(cur_entry_idx_ >= 0);
 
   if (!skip_linear_scan) {
     // Linear search (within restart block) for first key >= target
@@ -816,9 +878,32 @@ void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
   }
 }
 
-// Binary searches in restart array to find the starting restart point for the
-// linear scan, and stores it in `*index`. Assumes restart array does not
-// contain duplicate keys. It is guaranteed that the restart key at `*index + 1`
+// Get the key slice at a given restart point index.
+template <class TValue>
+template <typename DecodeKeyFunc>
+bool BlockIter<TValue>::GetRestartKey(uint32_t index, Slice* key) {
+  uint32_t region_offset = GetRestartPoint(index);
+  uint32_t shared;
+  uint32_t non_shared;
+  uint32_t value_offset;
+  const char* key_limit = data_ + GetKeysEndOffset();
+  const char* key_ptr =
+      DecodeKeyFunc()(data_ + region_offset, key_limit, &shared, &non_shared,
+                      values_section_ ? &value_offset : nullptr);
+  if (UNLIKELY(key_ptr == nullptr || shared != 0 ||
+               non_shared > static_cast<size_t>(key_limit - key_ptr))) {
+    CorruptionError();
+    return false;
+  }
+  *key = Slice(key_ptr, non_shared);
+  return true;
+}
+
+// Searches in restart array using binary search to find the starting restart
+// point for the linear scan, and stores it in `*index`. Assumes restart array
+// does not contain duplicate keys.
+//
+// It is guaranteed that the restart key at `*index + 1`
 // is strictly greater than `target` or does not exist (this can be used to
 // elide a comparison when linear scan reaches all the way to the next restart
 // key). Furthermore, `*skip_linear_scan` is set to indicate whether the
@@ -826,15 +911,15 @@ void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
 // compared again later.
 template <class TValue>
 template <typename DecodeKeyFunc>
-bool BlockIter<TValue>::BinarySeek(const Slice& target, uint32_t* index,
-                                   bool* skip_linear_scan) {
+bool BlockIter<TValue>::BinarySeekRestartPointIndex(const Slice& target,
+                                                    uint32_t* index,
+                                                    bool* skip_linear_scan) {
   if (restarts_ == 0) {
     // SST files dedicated to range tombstones are written with index blocks
     // that have no keys while also having `num_restarts_ == 1`. This would
-    // cause a problem for `BinarySeek()` as it'd try to access the first key
-    // which does not exist. We identify such blocks by the offset at which
-    // their restarts are stored, and return false to prevent any attempted
-    // key accesses.
+    // cause a problem as we'd try to access the first key which does not exist.
+    // We identify such blocks by the offset at which their restarts are stored,
+    // and return false to prevent any attempted key accesses.
     return false;
   }
 
@@ -842,23 +927,34 @@ bool BlockIter<TValue>::BinarySeek(const Slice& target, uint32_t* index,
   // Loop invariants:
   // - Restart key at index `left` is less than or equal to the target key. The
   //   sentinel index `-1` is considered to have a key that is less than all
-  //   keys.
+  //   keys. Doing this allows us to avoid a bounds check on left.
   // - Any restart keys after index `right` are strictly greater than the target
   //   key.
-  int64_t left = -1, right = num_restarts_ - 1;
+  int64_t left = -1;
+  int64_t right = num_restarts_ - 1;
+
   while (left != right) {
     // The `mid` is computed by rounding up so it lands in (`left`, `right`].
     int64_t mid = left + (right - left + 1) / 2;
-    uint32_t region_offset = GetRestartPoint(static_cast<uint32_t>(mid));
-    uint32_t shared, non_shared;
-    const char* key_ptr = DecodeKeyFunc()(
-        data_ + region_offset, data_ + restarts_, &shared, &non_shared);
-    if (key_ptr == nullptr || (shared != 0)) {
-      CorruptionError();
+    assert(left < mid && mid <= right);
+
+    Slice mid_key;
+    if (!GetRestartKey<DecodeKeyFunc>(static_cast<uint32_t>(mid), &mid_key)) {
       return false;
     }
-    Slice mid_key(key_ptr, non_shared);
-    UpdateRawKeyAndMaybePadMinTimestamp(mid_key);
+
+    if (has_common_prefix()) {
+      // Stripped block (format_version >= 8): the restart key is stored without
+      // the block's common user-key prefix; reconstruct the full key so the
+      // comparison against the (full) target is correct. This serves the index
+      // non-suffix-seek paths and any non-(reverse-)bytewise data block
+      // (optimize_key_common_prefix=kEnabled). (Reverse-)bytewise blocks take
+      // the suffix-seek path and never reach here.
+      raw_key_.SetKeyPrependingPrefix(common_prefix(), mid_key);
+    } else {
+      UpdateRawKeyAndMaybePadMinTimestamp(mid_key);
+    }
+
     int cmp = CompareCurrentKey(target);
     if (cmp < 0) {
       // Key at "mid" is smaller than "target". Therefore all
@@ -885,23 +981,427 @@ bool BlockIter<TValue>::BinarySeek(const Slice& target, uint32_t* index,
   return true;
 }
 
+template <class TValue>
+bool BlockIter<TValue>::StripSeekTargetPrefix(const Slice& target,
+                                              Slice* target_suffix,
+                                              bool* before_all) const {
+  assert(has_common_prefix());
+  // For a user-key block (index without seq) `target` is already a user key;
+  // for an internal-key block (data, index with seq) strip the 8-byte footer to
+  // compare the user-key portion against the block's common user-key prefix.
+  Slice target_user = raw_key_.IsUserKey() ? target : ExtractUserKey(target);
+  const size_t p = common_prefix_size_;
+  if (target_user.size() >= p &&
+      memcmp(target_user.data(), common_prefix().data(), p) == 0) {
+    // Target's user key starts with the block's common prefix; strip it. For an
+    // internal-key block the 8-byte footer stays at the end of the slice.
+    *target_suffix = Slice(target.data() + p, target.size() - p);
+    return true;
+  }
+  // Target diverges from the block prefix (within the first `p` user bytes, or
+  // is shorter). All block keys share the prefix, so the target compares to
+  // every block key with the same sign as (target_user vs common prefix).
+  int sign = icmp_.user_comparator()->Compare(target_user, common_prefix());
+  *before_all = sign <= 0;
+  return false;
+}
+
+// Binary search over restart points comparing prefix-stripped suffixes.
+// GetRestartKey returns the stored (already prefix-stripped) restart key, which
+// is compared directly against `target_suffix`. Mirrors
+// BinarySeekRestartPointIndex but avoids materializing full keys.
+template <class TValue>
+template <typename DecodeKeyFunc>
+bool BlockIter<TValue>::BinarySeekSuffix(const Slice& target_suffix,
+                                         uint32_t* index,
+                                         bool* skip_linear_scan) {
+  if (restarts_ == 0) {
+    return false;
+  }
+  *skip_linear_scan = false;
+  int64_t left = -1;
+  int64_t right = num_restarts_ - 1;
+
+  while (left != right) {
+    int64_t mid = left + (right - left + 1) / 2;
+    assert(left < mid && mid <= right);
+
+    Slice mid_key;
+    if (!GetRestartKey<DecodeKeyFunc>(static_cast<uint32_t>(mid), &mid_key)) {
+      return false;
+    }
+    int cmp = CompareKey(mid_key, target_suffix);
+    if (cmp < 0) {
+      left = mid;
+    } else if (cmp > 0) {
+      right = mid - 1;
+    } else {
+      *skip_linear_scan = true;
+      left = right = mid;
+    }
+  }
+
+  if (left == -1) {
+    *skip_linear_scan = true;
+    *index = 0;
+  } else {
+    *index = static_cast<uint32_t>(left);
+  }
+  return true;
+}
+
+// Linear scan within a restart interval comparing prefix-stripped suffixes.
+// Mirrors FindKeyAfterBinarySeek but uses CompareCurrentKeySuffix so the common
+// prefix bytes are skipped on every comparison.
+template <class TValue>
+void BlockIter<TValue>::FindKeyAfterBinarySeekSuffix(const Slice& target_suffix,
+                                                     uint32_t index,
+                                                     bool skip_linear_scan) {
+  SeekToRestartPoint(index);
+  NextImpl();
+  assert(cur_entry_idx_ >= 0);
+
+  if (!skip_linear_scan) {
+    uint32_t max_offset;
+    if (index + 1 < num_restarts_) {
+      max_offset = GetRestartPoint(index + 1);
+    } else {
+      max_offset = std::numeric_limits<uint32_t>::max();
+    }
+    while (true) {
+      NextImpl();
+      if (!Valid()) {
+        break;
+      }
+      if (current_ == max_offset) {
+        assert(CompareCurrentKeySuffix(target_suffix) > 0);
+        break;
+      } else if (CompareCurrentKeySuffix(target_suffix) >= 0) {
+        break;
+      }
+    }
+  }
+}
+
+// Similar effects to BinarySeekRestartPointIndex, except it uses a different
+// algorithm to search for the restart point index (i.e. interpolation search).
+// Interpolation search is typically more efficient for uniformly distributed
+// datasets.
+//
+// Typically, interpolation search requires an integer "value". But because we
+// are searching through variable length binary slices, we must estimate an
+// integer value for each key. Currently, the value is set to be the first 8
+// bytes (read big-endian) that do not share a prefix with the start and end
+// key. As a side effect, this can really only be used with the
+// BytewiseComparator().
+template <class TValue>
+template <typename DecodeKeyFunc>
+bool BlockIter<TValue>::InterpolationSeekRestartPointIndex(
+    const Slice& target, uint32_t* index, bool* skip_linear_scan) {
+  static constexpr int64_t kGuardLen = 8;
+  static constexpr uint64_t kMaxPoorSearches = 8;
+
+  if (restarts_ == 0) {
+    return false;
+  }
+
+  *skip_linear_scan = false;
+  // Currently it is assumed that comparator is always bytewise comparator, but
+  // it may also be useful to to generalize to reverse bytewise in the future.
+  assert(icmp_.user_comparator() == BytewiseComparator());
+
+  int64_t left = -1;
+  int64_t right = num_restarts_ - 1;
+  size_t shared_user_prefix_len = 0;
+
+  Slice left_key;
+  Slice right_key;
+  Slice left_key_suffix;
+  Slice right_key_suffix;
+  Slice target_suffix = target;
+  bool seek_failed = false;
+  bool first_iter = true;
+  uint64_t left_val = 0;
+  uint64_t right_val = 0;
+  uint64_t target_val = 0;
+
+  // A poor search is when less than half the search space is reduced, because
+  // binary search would do better. When there are kMaxPoorSearches in a row,
+  // then fallback to binary search. This helps bound worse cast performance.
+  uint64_t continuous_poor_searches = 0;
+
+  // Loop invariants while not first iteration AND seek has not failed:
+  // - arr[usable_left] = left_key, arr[right] = right_key
+  // - left < mid <= right, and arr[left] < target < arr[right + 1]
+  //
+  // The first iteration is used as an early optimization to determine initial
+  // bounds, and whether target is within those bounds.
+  const bool is_user_key = raw_key_.IsUserKey();
+  const Slice target_user_key = is_user_key ? target : ExtractUserKey(target);
+  while (left != right) {
+    int64_t mid = 0;
+
+    // If either search window is small or we've bad numerous bad guesses, then
+    // fallback to binary search
+    seek_failed = (right - left <= kGuardLen) ||
+                  continuous_poor_searches >= kMaxPoorSearches;
+
+    if (!seek_failed) {
+      // Interpolation seek reads left and right boundaries anyways, so we can
+      // set left = 0. The invariant that left <= target is still held because
+      // we early exit if left > target for the first iteration.
+      const uint32_t usable_left =
+          static_cast<uint32_t>(std::max<int64_t>(left, 0));
+
+      // First iteration: decode both boundary keys and compute shared prefix.
+      if (first_iter) {
+        if (!GetRestartKey<DecodeKeyFunc>(usable_left, &left_key)) {
+          return false;
+        }
+
+        if (!GetRestartKey<DecodeKeyFunc>(static_cast<uint32_t>(right),
+                                          &right_key)) {
+          return false;
+        }
+
+        // Compute the shared prefix length between the user key portions of
+        // the boundary keys. This is used to "normalize" the values calculated
+        // during interpolation search.
+        shared_user_prefix_len = left_key.difference_offset(right_key);
+        if (!is_user_key) {
+          // Ensure shared_user_prefix_len is only limited to user key. Suppose
+          // that the shared prefix of both keys are extended into the internal
+          // footer. If they are not the same user keys, then it is guaranteed
+          // left is the shorter one due to bytewise comparator. For reverse
+          // bytewise, this would be flipped.
+          shared_user_prefix_len = std::min<size_t>(
+              shared_user_prefix_len, left_key.size() - kNumInternalBytes);
+          assert(shared_user_prefix_len <=
+                 right_key.size() - kNumInternalBytes);
+        }
+
+        left_val =
+            ReadBe64FromKey(left_key, is_user_key, shared_user_prefix_len);
+        right_val =
+            ReadBe64FromKey(right_key, is_user_key, shared_user_prefix_len);
+        target_val =
+            ReadBe64FromKey(target, is_user_key, shared_user_prefix_len);
+      }
+
+      assert(shared_user_prefix_len <= left_key.size() &&
+             shared_user_prefix_len <= right_key.size());
+
+      if (first_iter && shared_user_prefix_len > 0) {
+        // It is not guaranteed that the shared_prefix of the left and right
+        // boundaries is a valid prefix of the target. If it is not, then we can
+        // early exit.
+        size_t cmp_len =
+            std::min(target_user_key.size(), shared_user_prefix_len);
+        int cmp = memcmp(target_user_key.data(), left_key.data(), cmp_len);
+        if (cmp < 0 || (cmp == 0 && cmp_len < shared_user_prefix_len)) {
+#ifndef NDEBUG
+          IterKey tmp_key;
+          tmp_key.SetIsUserKey(is_user_key);
+          UpdateRawKeyAndMaybePadMinTimestamp(tmp_key, left_key);
+          assert(CompareKey(tmp_key, target) >= 0);
+#endif
+          // if target size is less than shared_prefix length, and cmp == 0,
+          // then it is guaranteed <= left
+          *skip_linear_scan = true;
+          *index = usable_left;
+          return true;
+        } else if (cmp > 0) {
+#ifndef NDEBUG
+          IterKey tmp_key;
+          tmp_key.SetIsUserKey(is_user_key);
+          UpdateRawKeyAndMaybePadMinTimestamp(tmp_key, right_key);
+          assert(CompareKey(tmp_key, target) < 0);
+#endif
+          *index = static_cast<uint32_t>(right);
+          return true;
+        }
+      }
+
+      assert(shared_user_prefix_len <= target_user_key.size());
+      assert(memcmp(left_key.data(), target_user_key.data(),
+                    shared_user_prefix_len) == 0);
+      assert(memcmp(right_key.data(), target_user_key.data(),
+                    shared_user_prefix_len) == 0);
+
+      if (first_iter) {
+        left_key_suffix = Slice(left_key.data() + shared_user_prefix_len,
+                                left_key.size() - shared_user_prefix_len);
+        right_key_suffix = Slice(right_key.data() + shared_user_prefix_len,
+                                 right_key.size() - shared_user_prefix_len);
+        target_suffix = Slice(target.data() + shared_user_prefix_len,
+                              target.size() - shared_user_prefix_len);
+      }
+
+      if (left_val > right_val) {
+        CorruptionError("left key is greater than right key");
+        return false;
+      }
+
+      bool lte_left = false;
+      bool gt_right = false;
+
+      if (target_val < left_val) {
+        assert(first_iter);
+        assert(CompareKey(left_key_suffix, target_suffix) > 0);
+        lte_left = true;
+      } else if (target_val == left_val) {
+        // target_val == left_val doesn't imply target == left_key
+        // because ReadBe64FromKey only reads 8 bytes and skips sequence
+        // numbers. We need to check actual key order.
+        if (CompareKey(left_key_suffix, target_suffix) >= 0) {
+          assert(first_iter);
+          lte_left = true;
+        }
+      }
+
+      if (!lte_left && !seek_failed) {
+        if (target_val > right_val) {
+          // note that we only ever guarantee arr[target] < arr[right + 1], so
+          // it is possible to end up here even on non-first iteration
+          assert(CompareKey(right_key_suffix, target_suffix) < 0);
+          gt_right = true;
+        } else if (right_val == left_val) {
+          // cannot divide by 0
+          seek_failed = true;
+        }
+      }
+
+      // early exit if key is not within bounds
+      if (lte_left) {
+#ifndef NDEBUG
+        assert(!seek_failed);
+        IterKey tmp_key;
+        tmp_key.SetIsUserKey(is_user_key);
+        UpdateRawKeyAndMaybePadMinTimestamp(tmp_key, left_key);
+        assert(CompareKey(tmp_key, target) >= 0);
+#endif
+        *skip_linear_scan = true;
+        *index = usable_left;
+        return true;
+      }
+      if (gt_right) {
+#ifndef NDEBUG
+        assert(!seek_failed);
+        IterKey tmp_key;
+        tmp_key.SetIsUserKey(is_user_key);
+        UpdateRawKeyAndMaybePadMinTimestamp(tmp_key, right_key);
+        assert(CompareKey(tmp_key, target) < 0);
+#endif
+        *index = static_cast<uint32_t>(right);
+        return true;
+      }
+
+      if (!seek_failed) {
+#ifdef HAVE_UINT128_EXTENSION
+        __uint128_t range = right - usable_left;
+        __uint128_t target_delta = target_val - left_val;
+        uint64_t range_delta = right_val - left_val;
+        int64_t offset =
+            static_cast<int64_t>(range * target_delta / range_delta);
+#else
+        double ratio = static_cast<double>(target_val - left_val) /
+                       static_cast<double>(right_val - left_val);
+        assert(0 <= ratio && ratio <= 1);
+        int64_t range = right - usable_left;
+        int64_t offset = static_cast<int64_t>(range * ratio);
+#endif
+        left = usable_left;  // can reduce search space by 1
+        mid = usable_left + offset;
+        assert(mid <= right);
+        if (mid == usable_left) {
+          // this is to guarantee progress and avoid infinite loop
+          ++mid;
+        }
+      }
+    }
+
+    if (seek_failed) {
+      // Fallback to binary seek
+      mid = left + (right - left + 1) / 2;
+    }
+
+    assert(left < mid && mid <= right);
+
+    Slice mid_key;
+    if (!GetRestartKey<DecodeKeyFunc>(static_cast<uint32_t>(mid), &mid_key)) {
+      return false;
+    }
+
+    Slice mid_key_suffix(mid_key.data() + shared_user_prefix_len,
+                         mid_key.size() - shared_user_prefix_len);
+
+    UpdateRawKeyAndMaybePadMinTimestamp(mid_key_suffix);
+    int cmp = CompareCurrentKey(target_suffix);
+
+    int64_t previous_search_space = right - left;
+    if (cmp < 0) {
+      left = mid;
+      left_key = mid_key;
+      left_key_suffix = mid_key_suffix;
+      left_val = ReadBe64FromKey(left_key, is_user_key, shared_user_prefix_len);
+    } else if (cmp > 0) {
+      right = mid - 1;
+      if (!seek_failed && left != right) {
+        if (!GetRestartKey<DecodeKeyFunc>(static_cast<uint32_t>(right),
+                                          &right_key)) {
+          return false;
+        }
+        right_key_suffix = Slice(right_key.data() + shared_user_prefix_len,
+                                 right_key.size() - shared_user_prefix_len);
+        right_val =
+            ReadBe64FromKey(right_key, is_user_key, shared_user_prefix_len);
+      }
+    } else {
+      *skip_linear_scan = true;
+      left = right = mid;
+    }
+
+    // If seach space is not reduced by at least half, good chance this data is
+    // not uniform.
+    int64_t new_search_space = right - left;
+    if (new_search_space > previous_search_space / 2) {
+      ++continuous_poor_searches;
+    } else {
+      continuous_poor_searches = 0;
+    }
+
+    first_iter = false;
+  }
+
+  if (left == -1) {
+    // All keys in the block were strictly greater than `target`. So the very
+    // first key in the block is the final seek result.
+    *skip_linear_scan = true;
+    *index = 0;
+  } else {
+    *index = static_cast<uint32_t>(left);
+  }
+  return true;
+}
+
 // Compare target key and the block key of the block of `block_index`.
 // Return -1 if error.
 int IndexBlockIter::CompareBlockKey(uint32_t block_index, const Slice& target) {
-  uint32_t region_offset = GetRestartPoint(block_index);
-  uint32_t shared, non_shared;
-  const char* key_ptr =
-      value_delta_encoded_
-          ? DecodeKeyV4()(data_ + region_offset, data_ + restarts_, &shared,
-                          &non_shared)
-          : DecodeKey()(data_ + region_offset, data_ + restarts_, &shared,
-                        &non_shared);
-  if (key_ptr == nullptr || (shared != 0)) {
-    CorruptionError();
+  Slice block_key;
+  bool ok = value_delta_encoded_
+                ? GetRestartKey<DecodeKeyV4>(block_index, &block_key)
+                : GetRestartKey<DecodeKey>(block_index, &block_key);
+  if (!ok) {
     return 1;  // Return target is smaller
   }
-  Slice block_key(key_ptr, non_shared);
-  UpdateRawKeyAndMaybePadMinTimestamp(block_key);
+  if (has_common_prefix()) {
+    // Restart key is stored prefix-stripped; reconstruct the full key so the
+    // comparison against the (full) target is correct. This is the deferred,
+    // not-yet-suffix-optimized hash/kHashSearch path (see plan Phase 3).
+    raw_key_.SetKeyPrependingPrefix(common_prefix(), block_key);
+  } else {
+    UpdateRawKeyAndMaybePadMinTimestamp(block_key);
+  }
   return CompareCurrentKey(target);
 }
 
@@ -949,7 +1449,7 @@ bool IndexBlockIter::BinaryBlockIndexSeek(const Slice& target,
     if (block_ids[left] > 0 &&
         (left == left_bound || block_ids[left - 1] != block_ids[left] - 1) &&
         CompareBlockKey(block_ids[left] - 1, target) > 0) {
-      current_ = restarts_;
+      current_ = GetKeysEndOffset();
       *prefix_may_exist = false;
       return false;
     }
@@ -986,7 +1486,7 @@ bool IndexBlockIter::BinaryBlockIndexSeek(const Slice& target,
     }
 
     // Mark iterator invalid
-    current_ = restarts_;
+    current_ = GetKeysEndOffset();
     return false;
   }
 }
@@ -1005,7 +1505,7 @@ bool IndexBlockIter::PrefixSeek(const Slice& target, uint32_t* index,
   uint32_t num_blocks = prefix_index_->GetBlocks(target, &block_ids);
 
   if (num_blocks == 0) {
-    current_ = restarts_;
+    current_ = GetKeysEndOffset();
     *prefix_may_exist = false;
     return false;
   } else {
@@ -1015,39 +1515,12 @@ bool IndexBlockIter::PrefixSeek(const Slice& target, uint32_t* index,
   }
 }
 
-uint32_t Block::NumRestarts() const {
-  assert(size() >= 2 * sizeof(uint32_t));
-  uint32_t block_footer = DecodeFixed32(data() + size() - sizeof(uint32_t));
-  uint32_t num_restarts = block_footer;
-  if (size() > kMaxBlockSizeSupportedByHashIndex) {
-    // In BlockBuilder, we have ensured a block with HashIndex is less than
-    // kMaxBlockSizeSupportedByHashIndex (64KiB).
-    //
-    // Therefore, if we encounter a block with a size > 64KiB, the block
-    // cannot have HashIndex. So the footer will directly interpreted as
-    // num_restarts.
-    //
-    // Such check is for backward compatibility. We can ensure legacy block
-    // with a vary large num_restarts i.e. >= 0x80000000 can be interpreted
-    // correctly as no HashIndex even if the MSB of num_restarts is set.
-    return num_restarts;
-  }
-  BlockBasedTableOptions::DataBlockIndexType index_type;
-  UnPackIndexTypeAndNumRestarts(block_footer, &index_type, &num_restarts);
-  return num_restarts;
-}
-
 BlockBasedTableOptions::DataBlockIndexType Block::IndexType() const {
-  assert(size() >= 2 * sizeof(uint32_t));
-  if (size() > kMaxBlockSizeSupportedByHashIndex) {
-    // The check is for the same reason as that in NumRestarts()
-    return BlockBasedTableOptions::kDataBlockBinarySearch;
-  }
-  uint32_t block_footer = DecodeFixed32(data() + size() - sizeof(uint32_t));
-  uint32_t num_restarts = block_footer;
-  BlockBasedTableOptions::DataBlockIndexType index_type;
-  UnPackIndexTypeAndNumRestarts(block_footer, &index_type, &num_restarts);
-  return index_type;
+  assert(size() >= DataBlockFooter::kMinEncodedLength);
+  Slice input(data(), size());
+  DataBlockFooter footer;
+  footer.DecodeFrom(&input).PermitUncheckedError();
+  return footer.index_type;
 }
 
 Block::~Block() {
@@ -1057,50 +1530,116 @@ Block::~Block() {
   delete[] kv_checksum_;
 }
 
+Status Block::GetCorruptionStatus() const {
+  // Re-process the footer to get a detailed error status.
+  // This should only be called when size() == 0 (error marker).
+  assert(size() == 0);
+  // When size() == 0 and restart_offset_ != 0, restart_offset_ stores the
+  // original data size for re-decoding the footer to get detailed error.
+  if (restart_offset_ == 0) {
+    return Status::Corruption("bad block contents");
+  }
+  Slice input(contents_.data.data(), restart_offset_);
+  DataBlockFooter footer;
+  Status s = footer.DecodeFrom(&input);
+  if (!s.ok()) {
+    return s;  // Return the detailed error from DecodeFrom
+  }
+  // Footer decoded OK, so error was in later processing (shouldn't happen)
+  DEBUG_FAIL("ok status on presumed bad block contents");
+  return Status::Corruption("presumed bad block contents");
+}
+
 Block::Block(BlockContents&& contents, size_t read_amp_bytes_per_bit,
-             Statistics* statistics)
-    : contents_(std::move(contents)), restart_offset_(0), num_restarts_(0) {
+             Statistics* statistics, uint32_t restart_interval)
+    : contents_(std::move(contents)),
+      restart_offset_(0),
+      num_restarts_(0),
+      block_restart_interval_(restart_interval) {
   TEST_SYNC_POINT("Block::Block:0");
   auto& size = contents_.data.size_;
-  if (size < sizeof(uint32_t)) {
+  // `contents` is assumed to be uncompressed in the proper format
+  Slice input(contents_.data.data(), size);
+  DataBlockFooter footer;
+  Status s = footer.DecodeFrom(&input);
+  if (!s.ok()) {
+    // Save original size for GetCorruptionStatus() to re-decode footer
+    restart_offset_ = static_cast<uint32_t>(size);
     size = 0;  // Error marker
   } else {
-    // Should only decode restart points for uncompressed blocks
-    num_restarts_ = NumRestarts();
-    switch (IndexType()) {
+    // After DecodeFrom, input has the footer (and values_section_offset if
+    // separated_kv) removed. Each case below may strip additional suffix
+    // (e.g., hash index) so that input ends with just the restart array.
+    num_restarts_ = footer.num_restarts;
+    is_uniform_ = footer.is_uniform;
+    switch (footer.index_type) {
       case BlockBasedTableOptions::kDataBlockBinarySearch:
-        restart_offset_ = static_cast<uint32_t>(size) -
-                          (1 + num_restarts_) * sizeof(uint32_t);
-        if (restart_offset_ > size - sizeof(uint32_t)) {
-          // The size is too small for NumRestarts() and therefore
-          // restart_offset_ wrapped around.
-          size = 0;
-        }
         break;
-      case BlockBasedTableOptions::kDataBlockBinaryAndHash:
-        if (size < sizeof(uint32_t) /* block footer */ +
-                       sizeof(uint16_t) /* NUM_BUCK */) {
-          size = 0;
-          break;
-        }
-
+      case BlockBasedTableOptions::kDataBlockBinaryAndHash: {
         uint16_t map_offset;
-        data_block_hash_index_.Initialize(
-            contents_.data.data(),
-            /* chop off NUM_RESTARTS */
-            static_cast<uint16_t>(size - sizeof(uint32_t)), &map_offset);
-
-        restart_offset_ = map_offset - num_restarts_ * sizeof(uint32_t);
-
-        if (restart_offset_ > map_offset) {
-          // map_offset is too small for NumRestarts() and
-          // therefore restart_offset_ wrapped around.
-          size = 0;
+        if (!data_block_hash_index_.Initialize(contents_.data.data(),
+                                               input.size(), &map_offset)) {
+          size = 0;  // Corrupted hash index
           break;
         }
+        // Strip the hash index, leaving just data + restarts
+        input.remove_suffix(input.size() - map_offset);
         break;
+      }
       default:
         size = 0;  // Error marker
+    }
+    // After the switch, input should end with restarts[num_restarts_]
+    if (size != 0) {
+      if (input.size() < num_restarts_ * sizeof(uint32_t)) {
+        size = 0;  // Block too small for the declared number of restarts
+      } else {
+        restart_offset_ = static_cast<uint32_t>(input.size()) -
+                          num_restarts_ * sizeof(uint32_t);
+      }
+    }
+    // Set up values_section_ from footer if separated KV storage is used
+    if (size != 0 && footer.separated_kv) {
+      if (footer.values_section_offset > restart_offset_) {
+        // The footer decoded fine; the corruption is a semantic one that
+        // re-decoding cannot rediscover.
+        restart_offset_ = 0;
+        size = 0;  // Error marker
+      } else {
+        values_section_ = data() + footer.values_section_offset;
+      }
+    }
+    // Validate each restart offset before any iterator can use it for pointer
+    // arithmetic. Empty blocks have one restart at offset zero. Non-empty
+    // blocks require strictly increasing offsets within the keys section.
+    if (size != 0 && num_restarts_ >= 1) {
+      const char* restart_data = contents_.data.data() + restart_offset_;
+      const uint32_t keys_end_offset =
+          footer.separated_kv ? footer.values_section_offset : restart_offset_;
+      uint32_t previous_restart = 0;
+      bool invalid_restart = false;
+      for (uint32_t i = 0; i < num_restarts_; ++i) {
+        uint32_t restart = DecodeFixed32(restart_data + i * sizeof(uint32_t));
+        if (UNLIKELY((keys_end_offset == 0 && (i != 0 || restart != 0)) ||
+                     (keys_end_offset > 0 && restart >= keys_end_offset) ||
+                     (i > 0 && restart <= previous_restart))) {
+          invalid_restart = true;
+          break;
+        }
+        previous_restart = restart;
+      }
+      if (invalid_restart) {
+        restart_offset_ = 0;
+        size = 0;  // Error marker
+      } else {
+        // Common user-key prefix section (format_version >= 8): the prefix
+        // occupies the block's leading bytes [0, restarts[0]). A non-zero
+        // restarts[0] self-signals it.
+        const uint32_t first_restart = DecodeFixed32(restart_data);
+        if (first_restart > 0) {
+          common_prefix_size_ = first_restart;
+        }
+      }
     }
   }
   if (read_amp_bytes_per_bit != 0 && statistics && size != 0) {
@@ -1125,7 +1664,10 @@ void Block::InitializeDataBlockProtectionInfo(uint8_t protection_bytes_per_key,
         nullptr /* stats */, true /* block_contents_pinned */,
         true /* user_defined_timestamps_persisted */)};
     if (iter->status().ok()) {
-      block_restart_interval_ = iter->GetRestartInterval();
+      // Only calculate restart interval if not already set via table properties
+      if (block_restart_interval_ == 0) {
+        block_restart_interval_ = iter->GetRestartInterval();
+      }
     }
     uint32_t num_keys = 0;
     if (iter->status().ok()) {
@@ -1155,15 +1697,16 @@ void Block::InitializeDataBlockProtectionInfo(uint8_t protection_bytes_per_key,
 void Block::InitializeIndexBlockProtectionInfo(uint8_t protection_bytes_per_key,
                                                const Comparator* raw_ucmp,
                                                bool value_is_full,
-                                               bool index_has_first_key) {
+                                               bool index_has_first_key,
+                                               bool value_delta_escape) {
   protection_bytes_per_key_ = 0;
   if (num_restarts_ > 0 && protection_bytes_per_key > 0) {
-    // Note that `global_seqno` and `key_includes_seq` are hardcoded here. They
-    // do not impact how the index block is parsed. During checksum
+    // Note that `global_seqno` and `key_includes_seq` are hardcoded here.
+    // They do not impact how the index block is parsed. During checksum
     // construction/verification, we use the entire key buffer from
-    // raw_key_.GetKey() returned by iter->key() as the `key` part of key-value
-    // checksum, and the content of this buffer do not change for different
-    // values of `global_seqno` or `key_includes_seq`.
+    // raw_key_.GetKey() returned by iter->key() as the `key` part of
+    // key-value checksum, and the content of this buffer do not change for
+    // different values of `global_seqno` or `key_includes_seq`.
     // TODO(yuzhangyu): handle the implication of padding timestamp for kv
     // protection.
     std::unique_ptr<IndexBlockIter> iter{NewIndexIterator(
@@ -1171,10 +1714,13 @@ void Block::InitializeIndexBlockProtectionInfo(uint8_t protection_bytes_per_key,
         nullptr /* Statistics */, true /* total_order_seek */,
         index_has_first_key /* have_first_key */, false /* key_includes_seq */,
         value_is_full, true /* block_contents_pinned */,
-        true /* user_defined_timestamps_persisted*/,
-        nullptr /* prefix_index */)};
+        true /* user_defined_timestamps_persisted*/, nullptr /* prefix_index */,
+        BlockBasedTableOptions::kBinary, value_delta_escape)};
     if (iter->status().ok()) {
-      block_restart_interval_ = iter->GetRestartInterval();
+      // Only calculate restart interval if not already set via table properties
+      if (block_restart_interval_ == 0) {
+        block_restart_interval_ = iter->GetRestartInterval();
+      }
     }
     uint32_t num_keys = 0;
     if (iter->status().ok()) {
@@ -1238,7 +1784,7 @@ void Block::InitializeMetaIndexBlockProtectionInfo(
 MetaBlockIter* Block::NewMetaIterator(bool block_contents_pinned) {
   MetaBlockIter* iter = new MetaBlockIter();
   if (size() < 2 * sizeof(uint32_t)) {
-    iter->Invalidate(Status::Corruption("bad block contents"));
+    iter->Invalidate(GetCorruptionStatus());
     return iter;
   } else if (num_restarts_ == 0) {
     // Empty block.
@@ -1246,7 +1792,7 @@ MetaBlockIter* Block::NewMetaIterator(bool block_contents_pinned) {
   } else {
     iter->Initialize(data(), restart_offset_, num_restarts_,
                      block_contents_pinned, protection_bytes_per_key_,
-                     kv_checksum_, block_restart_interval_);
+                     kv_checksum_, block_restart_interval_, values_section_);
   }
   return iter;
 }
@@ -1263,7 +1809,7 @@ DataBlockIter* Block::NewDataIterator(const Comparator* raw_ucmp,
     ret_iter = new DataBlockIter;
   }
   if (size() < 2 * sizeof(uint32_t)) {
-    ret_iter->Invalidate(Status::Corruption("bad block contents"));
+    ret_iter->Invalidate(GetCorruptionStatus());
     return ret_iter;
   }
   if (num_restarts_ == 0) {
@@ -1276,10 +1822,12 @@ DataBlockIter* Block::NewDataIterator(const Comparator* raw_ucmp,
         read_amp_bitmap_.get(), block_contents_pinned,
         user_defined_timestamps_persisted,
         data_block_hash_index_.Valid() ? &data_block_hash_index_ : nullptr,
-        protection_bytes_per_key_, kv_checksum_, block_restart_interval_);
+        protection_bytes_per_key_, kv_checksum_, block_restart_interval_,
+        values_section_, Slice(data(), common_prefix_size_));
     if (read_amp_bitmap_) {
       if (read_amp_bitmap_->GetStatistics() != stats) {
-        // DB changed the Statistics pointer, we need to notify read_amp_bitmap_
+        // DB changed the Statistics pointer, we need to notify
+        // read_amp_bitmap_
         read_amp_bitmap_->SetStatistics(stats);
       }
     }
@@ -1293,7 +1841,9 @@ IndexBlockIter* Block::NewIndexIterator(
     IndexBlockIter* iter, Statistics* /*stats*/, bool total_order_seek,
     bool have_first_key, bool key_includes_seq, bool value_is_full,
     bool block_contents_pinned, bool user_defined_timestamps_persisted,
-    BlockPrefixIndex* prefix_index) {
+    BlockPrefixIndex* prefix_index,
+    BlockBasedTableOptions::BlockSearchType index_block_search_type,
+    bool value_delta_escape) {
   IndexBlockIter* ret_iter;
   if (iter != nullptr) {
     ret_iter = iter;
@@ -1301,7 +1851,7 @@ IndexBlockIter* Block::NewIndexIterator(
     ret_iter = new IndexBlockIter;
   }
   if (size() < 2 * sizeof(uint32_t)) {
-    ret_iter->Invalidate(Status::Corruption("bad block contents"));
+    ret_iter->Invalidate(GetCorruptionStatus());
     return ret_iter;
   }
   if (num_restarts_ == 0) {
@@ -1311,11 +1861,24 @@ IndexBlockIter* Block::NewIndexIterator(
   } else {
     BlockPrefixIndex* prefix_index_ptr =
         total_order_seek ? nullptr : prefix_index;
+
+    // Resolve kAuto to a concrete search type based on the block's
+    // uniformity flag. Interpolation search requires bytewise comparator;
+    // fall back to binary search otherwise.
+    auto resolved_search_type = index_block_search_type;
+    if (resolved_search_type == BlockBasedTableOptions::kAuto) {
+      resolved_search_type = (is_uniform_ && raw_ucmp == BytewiseComparator())
+                                 ? BlockBasedTableOptions::kInterpolation
+                                 : BlockBasedTableOptions::kBinary;
+    }
+
     ret_iter->Initialize(
         raw_ucmp, data(), restart_offset_, num_restarts_, global_seqno,
         prefix_index_ptr, have_first_key, key_includes_seq, value_is_full,
         block_contents_pinned, user_defined_timestamps_persisted,
-        protection_bytes_per_key_, kv_checksum_, block_restart_interval_);
+        protection_bytes_per_key_, kv_checksum_, block_restart_interval_,
+        values_section_, resolved_search_type, value_delta_escape,
+        Slice(data(), common_prefix_size_));
   }
 
   return ret_iter;

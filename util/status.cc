@@ -21,8 +21,8 @@ namespace ROCKSDB_NAMESPACE {
 
 std::unique_ptr<const char[]> Status::CopyState(const char* s) {
   const size_t cch = std::strlen(s) + 1;  // +1 for the null terminator
-  char* rv = new char[cch];
-  std::strncpy(rv, s, cch);
+  char* rv = new char[cch];               // does no zero-init;
+  std::memcpy(rv, s, cch);
   return std::unique_ptr<const char[]>(rv);
 }
 
@@ -46,7 +46,9 @@ static const char* msgs[static_cast<int>(Status::kMaxSubCode)] = {
     "IO fenced off",          // kIOFenced
     "Merge operator failed",  // kMergeOperatorFailed
     "Number of operands merged exceeded threshold",  // kMergeOperandThresholdExceeded
-    "MultiScan reached file prefetch limit",         // kMultiScanPrefetchLimit
+    "MultiScan reached file prefetch limit",         // kPrefetchLimitReached
+    "Not expected code path",                        // kNotExpectedCodePath
+    "All compactions aborted",                       // kCompactionAborted
 };
 
 Status::Status(Code _code, SubCode _subcode, const Slice& msg,

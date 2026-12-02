@@ -146,6 +146,26 @@ public interface DBOptionsInterface<T extends DBOptionsInterface<T>> {
   boolean paranoidChecks();
 
   /**
+   * If true, SST files are opened and validated asynchronously in the
+   * background after DB::Open returns. This reduces DB open time for
+   * databases with many SST files.
+   *
+   * Default: false
+   *
+   * @param openFilesAsync true to enable async file opening.
+   * @return the reference to the current option.
+   */
+  T setOpenFilesAsync(boolean openFilesAsync);
+
+  /**
+   * If true, SST files are opened and validated asynchronously in the
+   * background after DB::Open returns.
+   *
+   * @return a boolean indicating whether async file opening is enabled.
+   */
+  boolean openFilesAsync();
+
+  /**
    * Use to control write rate of flush and compaction. Flush has higher
    * priority than compaction. Rate limiting is disabled if nullptr.
    * Default: nullptr
@@ -1215,36 +1235,6 @@ public interface DBOptionsInterface<T extends DBOptionsInterface<T>> {
   boolean skipStatsUpdateOnDbOpen();
 
   /**
-   * If true, then {@link RocksDB#open(String)} will not fetch and check sizes of all sst files.
-   * This may significantly speed up startup if there are many sst files,
-   * especially when using non-default Env with expensive GetFileSize().
-   * We'll still check that all required sst files exist.
-   * If {@code paranoid_checks} is false, this option is ignored, and sst files are
-   * not checked at all.
-   *
-   * Default: false
-   *
-   * @param skipCheckingSstFileSizesOnDbOpen if true, then SST file sizes will not be checked
-   *                                         when calling {@link RocksDB#open(String)}.
-   * @return the reference to the current options.
-   */
-  T setSkipCheckingSstFileSizesOnDbOpen(final boolean skipCheckingSstFileSizesOnDbOpen);
-
-  /**
-   * If true, then {@link RocksDB#open(String)} will not fetch and check sizes of all sst files.
-   * This may significantly speed up startup if there are many sst files,
-   * especially when using non-default Env with expensive GetFileSize().
-   * We'll still check that all required sst files exist.
-   * If {@code paranoid_checks} is false, this option is ignored, and sst files are
-   * not checked at all.
-   *
-   * Default: false
-   *
-   * @return true, if file sizes will not be checked when calling {@link RocksDB#open(String)}.
-   */
-  boolean skipCheckingSstFileSizesOnDbOpen();
-
-  /**
    * Recovery mode to control the consistency while replaying WAL
    *
    * Default: {@link WALRecoveryMode#PointInTimeRecovery}
@@ -1591,6 +1581,21 @@ public interface DBOptionsInterface<T extends DBOptionsInterface<T>> {
    * @return true, if DB ID will be written to Manifest file.
    */
   boolean writeDbidToManifest();
+
+  /**
+   * Commits each durable OPTIONS file number in the MANIFEST for this writable
+   * open. If false, writes use legacy highest-numbered-OPTIONS behavior even
+   * when the MANIFEST contains an older committed number.
+   *
+   * @param track whether this writable open should commit OPTIONS file numbers
+   * @return the instance of the current object
+   */
+  T setTrackOptionsFileNumberInManifest(final boolean track);
+
+  /**
+   * @return whether this open commits OPTIONS file numbers in MANIFEST
+   */
+  boolean trackOptionsFileNumberInManifest();
 
   /**
    * The number of bytes to prefetch when reading the log. This is mostly useful

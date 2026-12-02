@@ -34,7 +34,9 @@
 namespace ROCKSDB_NAMESPACE {
 
 // Return true if the ith bit is set in combination represented by comb
-bool IsInCombination(size_t i, size_t comb) { return comb & (size_t(1) << i); }
+inline bool IsInCombination(size_t i, size_t comb) {
+  return comb & (size_t(1) << i);
+}
 
 enum WriteOrdering : bool { kOrderedWrite, kUnorderedWrite };
 
@@ -82,6 +84,12 @@ class TransactionTestBase : public ::testing::Test {
     txn_db_options.write_policy = write_policy;
     txn_db_options.rollback_merge_operands = true;
     txn_db_options.use_per_key_point_lock_mgr = use_per_key_point_lock_mgr;
+    // Reduce commit cache size from the default 2^23 (64MB) to 2^13 (64KB).
+    // The default is sized for production workloads but makes TSAN builds
+    // very slow because value-initializing 8M atomics triggers __tsan_memset,
+    // which updates shadow memory for every 8-byte cell.  Tests that need
+    // specific cache sizes (e.g., for wrapping/eviction) override this.
+    txn_db_options.wp_commit_cache_bits = 13;
     // This will stress write unprepared, by forcing write batch flush on every
     // write.
     txn_db_options.default_write_batch_flush_threshold = 1;
@@ -97,7 +105,7 @@ class TransactionTestBase : public ::testing::Test {
     EXPECT_OK(s);
   }
 
-  ~TransactionTestBase() {
+  ~TransactionTestBase() override {
     delete db;
     db = nullptr;
     // This is to skip the assert statement in FaultInjectionTestEnv. There
@@ -160,7 +168,7 @@ class TransactionTestBase : public ::testing::Test {
     } else {
       s = OpenWithStackableDB();
     }
-    assert(db != nullptr);
+    assert(!s.ok() || db != nullptr);
     return s;
   }
 
@@ -222,6 +230,37 @@ class TransactionTestBase : public ::testing::Test {
       delete stackable_db;
     }
     return s;
+  }
+
+  // Verifies that both Transaction::GetEntity and Transaction::MultiGetEntity
+  // read `expected_value` for `key` in the default column family.
+  void VerifyTxnGetEntity(Transaction* txn, const ReadOptions& read_options,
+                          const Slice& key, const std::string& expected_value) {
+    const WideColumns expected_columns{
+        {kDefaultWideColumnName, expected_value}};
+    ColumnFamilyHandle* const cfh = db->DefaultColumnFamily();
+
+    PinnableWideColumns columns;
+    ASSERT_OK(txn->GetEntity(read_options, cfh, key, &columns));
+    ASSERT_EQ(columns.columns(), expected_columns);
+
+    PinnableWideColumns multi_get_columns;
+    Status s;
+    txn->MultiGetEntity(read_options, cfh, 1, &key, &multi_get_columns, &s);
+    ASSERT_OK(s);
+    ASSERT_EQ(multi_get_columns.columns(), expected_columns);
+  }
+
+  void VerifyTxnGetEntityForUpdate(Transaction* txn,
+                                   const ReadOptions& read_options,
+                                   const Slice& key,
+                                   const std::string& expected_value) {
+    const WideColumns expected_columns{
+        {kDefaultWideColumnName, expected_value}};
+    PinnableWideColumns columns;
+    ASSERT_OK(txn->GetEntityForUpdate(read_options, db->DefaultColumnFamily(),
+                                      key, &columns));
+    ASSERT_EQ(columns.columns(), expected_columns);
   }
 
   std::atomic<size_t> linked = {0};
@@ -536,9 +575,9 @@ class MySQLStyleTransactionTest
 };
 
 class WriteCommittedTxnWithTsTest
-    : public TransactionTestBase,
-      public ::testing::WithParamInterface<
-          std::tuple<bool, bool, bool, bool, int64_t>> {
+    : public ::testing::WithParamInterface<
+          std::tuple<bool, bool, bool, bool, int64_t>>,
+      public TransactionTestBase {
  public:
   WriteCommittedTxnWithTsTest()
       : TransactionTestBase(std::get<0>(GetParam()), std::get<1>(GetParam()),
@@ -578,9 +617,9 @@ class WriteCommittedTxnWithTsTest
 };
 
 class TimestampedSnapshotWithTsSanityCheck
-    : public TransactionTestBase,
-      public ::testing::WithParamInterface<std::tuple<
-          bool, bool, TxnDBWritePolicy, WriteOrdering, bool, int64_t>> {
+    : public ::testing::WithParamInterface<std::tuple<
+          bool, bool, TxnDBWritePolicy, WriteOrdering, bool, int64_t>>,
+      public TransactionTestBase {
  public:
   explicit TimestampedSnapshotWithTsSanityCheck()
       : TransactionTestBase(std::get<0>(GetParam()), std::get<1>(GetParam()),

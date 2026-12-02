@@ -36,6 +36,7 @@
 
 #include "memory/allocator.h"
 #include "port/port.h"
+#include "rocksdb/slice.h"
 #include "util/atomic.h"
 #include "util/random.h"
 
@@ -55,6 +56,9 @@ class SkipList {
   // No copying allowed
   SkipList(const SkipList&) = delete;
   void operator=(const SkipList&) = delete;
+  SkipList(SkipList&&) = delete;
+  void operator=(SkipList&&) = delete;
+  ~SkipList() = default;
 
   // Insert key into the list.
   // REQUIRES: nothing that compares equal to key is currently in the list.
@@ -197,14 +201,14 @@ struct SkipList<Key, Comparator>::Node {
 
  private:
   // Array of length equal to the node height.  next_[0] is lowest level link.
-  AcqRelAtomic<Node*> next_[1];
+  Atomic<Node*> next_[1];
 };
 
 template <typename Key, class Comparator>
 typename SkipList<Key, Comparator>::Node* SkipList<Key, Comparator>::NewNode(
     const Key& key, int height) {
-  char* mem = allocator_->AllocateAligned(
-      sizeof(Node) + sizeof(AcqRelAtomic<Node*>) * (height - 1));
+  char* mem = allocator_->AllocateAligned(sizeof(Node) +
+                                          sizeof(Atomic<Node*>) * (height - 1));
   return new (mem) Node(key);
 }
 

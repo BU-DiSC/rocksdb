@@ -52,8 +52,6 @@ class BlockBasedTableFactory : public TableFactory {
   explicit BlockBasedTableFactory(
       const BlockBasedTableOptions& table_options = BlockBasedTableOptions());
 
-  ~BlockBasedTableFactory() {}
-
   // Method to allow CheckedCast to work for this class
   static const char* kClassName() { return kBlockBasedTableName(); }
 
@@ -86,8 +84,6 @@ class BlockBasedTableFactory : public TableFactory {
   TailPrefetchStats* tail_prefetch_stats() {
     return &shared_state_->tail_prefetch_stats;
   }
-
-  static constexpr int kMinSupportedFormatVersion = 2;
 
  protected:
   const void* GetOptionsPtr(const std::string& name) const override;

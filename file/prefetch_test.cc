@@ -12,6 +12,7 @@
 #include "tools/io_tracer_parser_tool.h"
 #endif
 #include "rocksdb/flush_block_policy.h"
+#include "util/defer.h"
 #include "util/random.h"
 
 namespace {
@@ -669,7 +670,7 @@ TEST_P(PrefetchTest, ConfigureAutoMaxReadaheadSize) {
     MoveFilesToLevel(level);
   }
   Close();
-  std::vector<int> buff_prefectch_level_count = {0, 0, 0};
+  std::vector<int> buff_prefetch_level_count = {0, 0, 0};
   ASSERT_OK(TryReopen(options));
   {
     auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ReadOptions()));
@@ -707,7 +708,7 @@ TEST_P(PrefetchTest, ConfigureAutoMaxReadaheadSize) {
         iter->Next();
       }
 
-      buff_prefectch_level_count[level] = buff_prefetch_count;
+      buff_prefetch_level_count[level] = buff_prefetch_count;
       if (support_prefetch && !use_direct_io) {
         if (level == 0) {
           ASSERT_FALSE(fs->IsPrefetchCalled());
@@ -728,7 +729,7 @@ TEST_P(PrefetchTest, ConfigureAutoMaxReadaheadSize) {
   }
 
   if (!support_prefetch) {
-    ASSERT_GT(buff_prefectch_level_count[1], buff_prefectch_level_count[2]);
+    ASSERT_GT(buff_prefetch_level_count[1], buff_prefetch_level_count[2]);
   }
 
   SyncPoint::GetInstance()->DisableProcessing();
@@ -814,7 +815,7 @@ TEST_P(PrefetchTest, ConfigureInternalAutoReadaheadSize) {
                                       "{initial_auto_readahead_size=0;}"}}));
           break;
         case 1:
-          // intial_auto_readahead_size and max_auto_readahead_size are set
+          // initial_auto_readahead_size and max_auto_readahead_size are set
           // same so readahead_size remains same.
           ASSERT_OK(db_->SetOptions({{"block_based_table_factory",
                                       "{initial_auto_readahead_size=4096;max_"
@@ -1081,7 +1082,7 @@ TEST_P(PrefetchTest, PrefetchWhenReseek) {
   }
   {
     /*
-     * Reesek keys from Single Data Block.
+     * Reseek keys from Single Data Block.
      */
     auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ReadOptions()));
     iter->Seek(BuildKey(0));
@@ -1116,9 +1117,8 @@ TEST_P(PrefetchTest, PrefetchWhenReseek) {
     ASSERT_TRUE(iter->Valid());
     iter->Seek(BuildKey(1008));
     ASSERT_TRUE(iter->Valid());
-    iter->Seek(
-        BuildKey(996));  // Reseek won't prefetch any data and
-                         // readahead_size will be initiallized to 8*1024.
+    iter->Seek(BuildKey(996));  // Reseek won't prefetch any data and
+                                // readahead_size will be initialized to 8*1024.
     ASSERT_TRUE(iter->Valid());
     iter->Seek(BuildKey(992));
     ASSERT_TRUE(iter->Valid());
@@ -1551,6 +1551,19 @@ TEST_F(PrefetchTest, PrefetchWithBlockLookupAutoTuneWithPrev) {
   Close();
 }
 
+// A `MockFS` that advertises async IO support. `ArenaWrappedDBIter` clears
+// `ReadOptions::async_io` unless the file system advertises it, so without this
+// the `async_io` test variant would run the sync path.
+class AsyncIOMockFS : public MockFS {
+ public:
+  using MockFS::MockFS;
+
+  void SupportedOps(int64_t& supported_ops) override {
+    MockFS::SupportedOps(supported_ops);
+    supported_ops |= (1 << FSSupportedOps::kAsyncIO);
+  }
+};
+
 class PrefetchTrimReadaheadTestParam
     : public DBTestBase,
       public ::testing::WithParamInterface<
@@ -1583,6 +1596,147 @@ class PrefetchTrimReadaheadTestParam
     table_options.flush_block_policy_factory.reset(
         new FlushBlockBySizePolicyFactory());
   }
+
+  void RunSeekToFirstAfterSeekIgnoresStalePrefix(bool async_io) {
+    const bool auto_readahead_size = std::get<1>(GetParam());
+
+    std::shared_ptr<MockFS> fs =
+        async_io ? std::make_shared<AsyncIOMockFS>(
+                       FileSystem::Default(), false /* support_prefetch */,
+                       true /* small_buffer_alignment */)
+                 : std::make_shared<MockFS>(FileSystem::Default(),
+                                            false /* support_prefetch */,
+                                            true /* small_buffer_alignment */);
+    std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+    // Close the DB before the local `env` is destroyed, even if an assertion
+    // below exits early: ~DBTestBase() closes it after `env` is already gone.
+    Defer close_db_on_exit([this]() { Close(); });
+
+    Options options;
+    SetGenericOptions(env.get(), options);
+    BlockBasedTableOptions table_options;
+    SetBlockBasedTableOptions(table_options);
+    // An explicit cache so both scans below start equally cold: a warm cache
+    // serves every block without touching the file, which suppresses readahead
+    // and would make the comparison meaningless.
+    std::shared_ptr<Cache> block_cache = NewLRUCache(8 * 1024 * 1024);
+    table_options.block_cache = block_cache;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+    ASSERT_OK(TryReopen(options));
+
+    constexpr int kNumKeysUnderPrefix = 40;
+    constexpr int kNumOtherPrefixes = 10;
+    WriteBatch batch;
+    for (int i = 0; i < kNumKeysUnderPrefix; i++) {
+      ASSERT_OK(batch.Put(kPrefix + Key(i), rnd.RandomString(100)));
+    }
+    // Keys under other prefixes, so that a trim against a prefix other than
+    // "a_prefix_" has somewhere to stop short of.
+    for (int i = 0; i < kNumOtherPrefixes; i++) {
+      const std::string diff_prefix =
+          std::string(1, char('c' + i)) + kPrefix.substr(1);
+      ASSERT_OK(batch.Put(diff_prefix + Key(i), rnd.RandomString(100)));
+    }
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(db_->Flush(FlushOptions()));
+
+    // The file must stay in L0 so the merging iterator holds and reuses this
+    // table iterator across Seek()/SeekToFirst() instead of rebuilding it,
+    // which would discard the stale member and hide the bug.
+    ASSERT_EQ(1, NumTableFilesAtLevel(0));
+
+    ReadOptions ro;
+    ro.prefix_same_as_start = true;
+    ro.auto_readahead_size = auto_readahead_size;
+    ro.async_io = async_io;
+    // Small enough that the scan exhausts the buffer and re-prefetches, so the
+    // trimming prefix is consulted repeatedly rather than once for the file.
+    ro.readahead_size = 1024;
+
+    // The `async_io` variant reaches the key-loss form of the bug only because
+    // `FilePrefetchBuffer` has a second buffer, prefetched with
+    // `read_curr_block=false`. Count that path so this variant cannot silently
+    // decay into a duplicate of the synchronous one.
+    int extra_prefetch_buff_cnt = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "FilePrefetchBuffer::PrefetchAsync:ExtraPrefetching",
+        [&extra_prefetch_buff_cnt](void*) { ++extra_prefetch_buff_cnt; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Defer disable_sync_point([]() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+
+    auto count_from_seek_to_first = [this](Iterator* iter) {
+      int num_keys = 0;
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        EXPECT_EQ(kPrefix, iter->key().ToString().substr(0, kPrefix.size()));
+        ++num_keys;
+      }
+      EXPECT_OK(iter->status());
+      return num_keys;
+    };
+
+    // Control: SeekToFirst() on an iterator with nothing stale, cold cache.
+    block_cache->EraseUnRefEntries();
+    ASSERT_OK(options.statistics->Reset());
+    int num_keys_control = 0;
+    {
+      auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
+      num_keys_control = count_from_seek_to_first(iter.get());
+    }
+    const uint64_t trimmed_control =
+        options.statistics->getTickerCount(READAHEAD_TRIMMED);
+
+    // The same scan from an equally cold cache, differing only in that it
+    // follows a Seek() past the last key, which assigns the trimming prefix.
+    block_cache->EraseUnRefEntries();
+    ASSERT_OK(options.statistics->Reset());
+    extra_prefetch_buff_cnt = 0;
+    int num_keys_after_seek = 0;
+    {
+      auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
+      const std::string seek_key = std::string(1, 'z') + kPrefix.substr(1);
+      iter->Seek(seek_key);
+      ASSERT_OK(iter->status());
+      ASSERT_FALSE(iter->Valid());
+      // That Seek() must read no data block, or this scan does not start as
+      // cold as the control and the two trim counts are not comparable.
+      ASSERT_EQ(0, options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS));
+      ASSERT_EQ(0, options.statistics->getTickerCount(READAHEAD_TRIMMED));
+
+      num_keys_after_seek = count_from_seek_to_first(iter.get());
+    }
+    const uint64_t trimmed_after_seek =
+        options.statistics->getTickerCount(READAHEAD_TRIMMED);
+
+    ASSERT_EQ(kNumKeysUnderPrefix, num_keys_control);
+    // Pin the trim counter down on the control side so the comparison below
+    // cannot pass vacuously: without `auto_readahead_size` nothing may be
+    // trimmed at all, and with it the trimming path has to be live.
+    if (auto_readahead_size) {
+      ASSERT_GT(trimmed_control, 0);
+    } else {
+      ASSERT_EQ(0, trimmed_control);
+    }
+
+    // A preceding Seek() must not change what SeekToFirst() does: this scan
+    // visits the same blocks, so it must return the same keys and trim exactly
+    // as much as the control -- no more. (The control's trims come from
+    // block-cache hits and index bounds, which a stale prefix does not affect.)
+    ASSERT_EQ(num_keys_control, num_keys_after_seek);
+    ASSERT_EQ(trimmed_control, trimmed_after_seek);
+
+    // Last, so the two assertions above stay the ones that report a
+    // regression: the `async_io` variant is only worth having while it reaches
+    // the extra-buffer prefetch path, and the synchronous one must not.
+    if (async_io) {
+      ASSERT_GT(extra_prefetch_buff_cnt, 0);
+    } else {
+      ASSERT_EQ(0, extra_prefetch_buff_cnt);
+    }
+  }
 };
 
 INSTANTIATE_TEST_CASE_P(
@@ -1590,7 +1744,7 @@ INSTANTIATE_TEST_CASE_P(
     ::testing::Combine(
         // Params are as follows -
         // Param 0 - TableOptions::index_shortening
-        // Param 2 - ReadOptinos::auto_readahead_size
+        // Param 2 - ReadOptions::auto_readahead_size
         ::testing::Values(
             BlockBasedTableOptions::IndexShorteningMode::kNoShortening,
             BlockBasedTableOptions::IndexShorteningMode::kShortenSeparators,
@@ -1674,6 +1828,96 @@ TEST_P(PrefetchTrimReadaheadTestParam, PrefixSameAsStart) {
     ASSERT_EQ(readahead_trimmed, 0);
   }
   Close();
+}
+
+// Regression test: a `SeekToFirst()` must not trim readahead against a prefix
+// left behind by an earlier `Seek()` on the same iterator. Under
+// `prefix_same_as_start`, `DBIter::SeekToFirst()` derives its prefix from the
+// first key it finds, so an earlier seek key describes a key range this
+// positioning is not scanning, and trimming against it defeats readahead for
+// the whole scan.
+//
+// The key count is asserted as well as the trim counter because a mis-trim can
+// also end the scan early and drop keys, which the `async_io` variant below
+// exhibits and explains.
+TEST_P(PrefetchTrimReadaheadTestParam, SeekToFirstAfterSeekIgnoresStalePrefix) {
+  if (mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mem or non-encrypted environment");
+    return;
+  }
+
+  RunSeekToFirstAfterSeekIgnoresStalePrefix(false /* async_io */);
+}
+
+// With `async_io`, `FilePrefetchBuffer` prefetches into extra buffers with
+// `read_curr_block=false`, which skips the early return in
+// `BlockCacheLookupForReadAheadSize()` and lets a mis-trim escalate into
+// `is_index_out_of_bound_` -- ending the scan early and silently dropping keys
+// rather than only slowing it down.
+TEST_P(PrefetchTrimReadaheadTestParam,
+       SeekToFirstAfterSeekIgnoresStalePrefixAsyncIO) {
+  if (mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mem or non-encrypted environment");
+    return;
+  }
+
+  RunSeekToFirstAfterSeekIgnoresStalePrefix(true /* async_io */);
+}
+
+TEST_P(PrefetchTrimReadaheadTestParam, IterateUpperBoundAtEndOfIndex) {
+  if (mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mem or non-encrypted environment");
+    return;
+  }
+  const bool auto_readahead_size = std::get<1>(GetParam());
+
+  std::shared_ptr<MockFS> fs = std::make_shared<MockFS>(
+      FileSystem::Default(), false /* support_prefetch */,
+      true /* small_buffer_alignment */);
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  Options options;
+  SetGenericOptions(env.get(), options);
+  options.prefix_extractor.reset();
+  BlockBasedTableOptions table_options;
+  SetBlockBasedTableOptions(table_options);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  ASSERT_OK(TryReopen(options));
+
+  for (int i = 0; i < 64; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), "key" + std::to_string(i),
+                       rnd.RandomString(100)));
+  }
+  ASSERT_OK(db_->Flush(FlushOptions()));
+
+  ReadOptions ro;
+  ro.async_io = true;
+  ro.auto_readahead_size = auto_readahead_size;
+  ro.readahead_size = 1024 * 1024;
+  const Slice upper_bound("keyz");
+  ro.iterate_upper_bound = &upper_bound;
+
+  ASSERT_OK(options.statistics->Reset());
+  int num_keys = 0;
+  Status iter_status;
+  {
+    auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
+    for (iter->Seek("key0"); iter->Valid(); iter->Next()) {
+      ++num_keys;
+    }
+    iter_status = iter->status();
+  }
+  auto readahead_trimmed =
+      options.statistics->getTickerCount(READAHEAD_TRIMMED);
+
+  Close();
+  ASSERT_OK(iter_status);
+  ASSERT_EQ(num_keys, 64);
+  if (auto_readahead_size) {
+    ASSERT_GT(readahead_trimmed, 0);
+  } else {
+    ASSERT_EQ(readahead_trimmed, 0);
+  }
 }
 
 // This test verifies the functionality of ReadOptions.adaptive_readahead.
@@ -2129,7 +2373,8 @@ TEST_P(PrefetchTest1, SeekWithExtraPrefetchAsyncIO) {
 
   ASSERT_OK(db_->CompactRange(CompactRangeOptions(), &least, &greatest));
   Close();
-  int buff_prefetch_count = 0, extra_prefetch_buff_cnt = 0;
+  int buff_prefetch_count = 0;
+  int extra_prefetch_buff_cnt = 0;
   for (size_t i = 0; i < 3; i++) {
     table_options.num_file_reads_for_auto_readahead = i;
     options.table_factory.reset(NewBlockBasedTableFactory(table_options));
@@ -2518,6 +2763,187 @@ TEST_P(PrefetchTest1, SeekParallelizationTest) {
   Close();
 }
 
+TEST_P(PrefetchTest1, PollErrorRecoveryDuringIteration) {
+  // This end-to-end test verifies that Poll() errors during async prefetching
+  // are properly propagated to the iterator. When Poll() fails, the iterator
+  // should stop and return an IOError status.
+  //
+  // With error injection on the 3rd Poll call, the iterator reads ~231 keys
+  // (out of 500) before encountering the error.
+
+  if (mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mem or non-encrypted environment");
+    return;
+  }
+
+  const int kNumKeys = 500;
+  std::shared_ptr<MockFS> fs = std::make_shared<MockFS>(
+      FileSystem::Default(), /*support_prefetch=*/false);
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+
+  bool use_direct_io = GetParam();
+  Options options;
+  SetGenericOptions(env.get(), use_direct_io, options);
+  options.statistics = CreateDBStatistics();
+  BlockBasedTableOptions table_options;
+  SetBlockBasedTableOptions(table_options);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  Status s = TryReopen(options);
+  if (use_direct_io && (s.IsNotSupported() || s.IsInvalidArgument())) {
+    ROCKSDB_GTEST_SKIP("Direct IO not supported");
+    return;
+  }
+  ASSERT_OK(s);
+
+  // Write keys with known values so we can verify correctness
+  std::map<std::string, std::string> expected_data;
+  {
+    WriteBatch batch;
+    for (int i = 0; i < kNumKeys; i++) {
+      std::string key = BuildKey(i);
+      std::string value = "value_" + std::to_string(i) + "_" +
+                          std::string(100, 'x');  // Make values ~110 bytes
+      ASSERT_OK(batch.Put(key, value));
+      expected_data[key] = value;
+    }
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Flush());
+  }
+
+  std::string start_key = BuildKey(0);
+  std::string end_key = BuildKey(kNumKeys - 1);
+  Slice least(start_key.data(), start_key.size());
+  Slice greatest(end_key.data(), end_key.size());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), &least, &greatest));
+
+  // Set up callbacks to track async IO and inject Poll errors
+  std::atomic<int> poll_call_count{0};
+  std::atomic<int> poll_error_injected_count{0};
+  bool read_async_called = false;
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "FilePrefetchBuffer::PollIfNeeded:IOStatus", [&](void* arg) {
+        poll_call_count++;
+        int current_count = poll_call_count.load();
+
+        // Inject error on the third Poll call to allow some keys to be read
+        // first
+        if (current_count == 3) {
+          IOStatus* io_s = static_cast<IOStatus*>(arg);
+          *io_s = IOStatus::IOError("Injected Poll error for e2e testing");
+          poll_error_injected_count++;
+          std::cout << "PollErrorRecoveryDuringIteration: Injected error on "
+                       "Poll call #"
+                    << current_count << std::endl;
+        }
+      });
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "UpdateResults::io_uring_result",
+      [&](void* /*arg*/) { read_async_called = true; });
+
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Iterate through all keys with async IO enabled
+  ReadOptions ro;
+  ro.async_io = true;
+  ro.adaptive_readahead = true;
+
+  int keys_read = 0;
+  int data_mismatches = 0;
+  Status iter_status;
+  {
+    auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      std::string key = iter->key().ToString();
+      std::string value = iter->value().ToString();
+
+      auto it = expected_data.find(key);
+      if (it == expected_data.end()) {
+        std::cout << "PollErrorRecoveryDuringIteration: Unexpected key: " << key
+                  << std::endl;
+        data_mismatches++;
+      } else if (it->second != value) {
+        std::cout << "PollErrorRecoveryDuringIteration: Value mismatch for key "
+                  << key << std::endl;
+        data_mismatches++;
+      }
+      keys_read++;
+    }
+    iter_status = iter->status();
+  }
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // Log results
+  std::cout << "PollErrorRecoveryDuringIteration: " << "read_async_called="
+            << read_async_called << ", poll_calls=" << poll_call_count.load()
+            << ", poll_errors_injected=" << poll_error_injected_count.load()
+            << ", keys_read=" << keys_read << ", expected_keys=" << kNumKeys
+            << ", data_mismatches=" << data_mismatches
+            << ", iter_status=" << iter_status.ToString() << std::endl;
+
+  // Verify no data mismatches occurred for keys that were read
+  ASSERT_EQ(data_mismatches, 0)
+      << "Found " << data_mismatches << " data mismatches";
+
+  if (read_async_called) {
+    // Async IO was used - verify Poll error was injected and propagated
+    ASSERT_EQ(poll_call_count.load(), 3)
+        << "Expected exactly 3 Poll calls when error injected on 3rd call";
+    ASSERT_EQ(poll_error_injected_count.load(), 1)
+        << "Expected exactly 1 Poll error to be injected";
+
+    // The iterator should have stopped with an error status
+    ASSERT_TRUE(iter_status.IsIOError())
+        << "Expected iterator to report IOError after Poll failure, got: "
+        << iter_status.ToString();
+
+    std::cout << "PollErrorRecoveryDuringIteration: Successfully verified "
+                 "Poll error was injected and propagated to iterator"
+              << std::endl;
+  } else {
+    // Async IO not supported - iterator should complete successfully
+    ASSERT_OK(iter_status);
+    ASSERT_EQ(keys_read, kNumKeys);
+    std::cout << "PollErrorRecoveryDuringIteration: Async IO (io_uring) not "
+                 "supported on this platform, verified data correctness"
+              << std::endl;
+  }
+
+  // Retry iteration without error injection - verify all data is still readable
+  // This confirms the Poll error didn't corrupt state
+  {
+    int retry_keys_read = 0;
+    int retry_data_mismatches = 0;
+    auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      std::string key = iter->key().ToString();
+      std::string value = iter->value().ToString();
+
+      auto it = expected_data.find(key);
+      if (it == expected_data.end()) {
+        retry_data_mismatches++;
+      } else if (it->second != value) {
+        retry_data_mismatches++;
+      }
+      retry_keys_read++;
+    }
+    ASSERT_OK(iter->status())
+        << "Retry iteration failed: " << iter->status().ToString();
+    ASSERT_EQ(retry_keys_read, kNumKeys)
+        << "Retry should read all " << kNumKeys << " keys";
+    ASSERT_EQ(retry_data_mismatches, 0)
+        << "Retry found " << retry_data_mismatches << " data mismatches";
+    std::cout << "PollErrorRecoveryDuringIteration: Retry succeeded, read all "
+              << retry_keys_read << " keys correctly" << std::endl;
+  }
+
+  Close();
+}
+
 namespace {
 #ifdef GFLAGS
 const int kMaxArgCount = 100;
@@ -2872,6 +3298,10 @@ TEST_P(PrefetchTest, SeekParallelizationTestWithPosix) {
 
   {
     ASSERT_OK(options.statistics->Reset());
+    // `get_perf_context()` is cumulative and thread-local; reset it so the
+    // `number_async_seek` assertion below is about this iterator, as the
+    // sibling tests above do.
+    get_perf_context()->Reset();
     // Each block contains around 4 keys.
     auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
     iter->Seek(BuildKey(0));  // Prefetch data because of seek parallelization.
@@ -3041,7 +3471,11 @@ class FilePrefetchBufferTest : public testing::Test {
     stats_ = CreateDBStatistics();
   }
 
-  void TearDown() override { EXPECT_OK(DestroyDir(env_, test_dir_)); }
+  void TearDown() override {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    EXPECT_OK(DestroyDir(env_, test_dir_));
+  }
 
   void Write(const std::string& fname, const std::string& content) {
     std::unique_ptr<FSWritableFile> f;
@@ -3303,7 +3737,7 @@ TEST_F(FilePrefetchBufferTest, SyncReadaheadStats) {
   ASSERT_EQ(stats->getAndResetTickerCount(PREFETCH_HITS), 1);
   ASSERT_EQ(stats->getAndResetTickerCount(PREFETCH_BYTES_USEFUL), 8192);
 
-  // Now read some data with length doesn't align with aligment and it needs
+  // Now read some data with length doesn't align with alignment and it needs
   // prefetching. Read from 16000 with length 10000 (i.e. requested end offset -
   // 26000).
   ASSERT_TRUE(
@@ -3375,6 +3809,118 @@ TEST_F(FilePrefetchBufferTest, ForCompaction) {
       strncmp(result.data(), content.substr(60000, 64 * 1024 - 60000).c_str(),
               64 * 1024 - 60000),
       0);
+}
+
+TEST_F(FilePrefetchBufferTest, PollErrorPropagation) {
+  // This test verifies that Poll() errors in PollIfNeeded are properly
+  // propagated rather than being silently ignored.
+
+  std::string fname = "poll-error-test";
+  Random rand(0);
+  std::string content = rand.RandomString(32768);
+  Write(fname, content);
+
+  FileOptions opts;
+  std::unique_ptr<RandomAccessFileReader> r;
+  Read(fname, opts, &r);
+
+  // Set up readahead params for async prefetching
+  ReadaheadParams readahead_params;
+  readahead_params.initial_readahead_size = 16384;
+  readahead_params.max_readahead_size = 16384;
+
+  FilePrefetchBuffer fpb(readahead_params, /*enable=*/true,
+                         /*track_min_offset=*/false, fs());
+
+  Slice result;
+  // Start an async prefetch to set up async_read_in_progress_ state
+  Status s = fpb.PrefetchAsync(IOOptions(), r.get(), 0, 4096, &result);
+
+  // Skip test on platforms that don't support async IO.
+  if (s.IsNotSupported()) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+  ASSERT_TRUE(s.IsTryAgain());
+
+  // With the ReadAsync sync fallback, PrefetchAsync returns TryAgain even when
+  // async IO is unavailable (data is read synchronously, but data_found was
+  // false at entry). Detect by checking async_read_in_progress_ on the buffer.
+  {
+    std::vector<std::tuple<uint64_t, size_t, bool>> buf_info(1);
+    fpb.TEST_GetBufferOffsetandSize(buf_info);
+    bool async_read_in_progress = std::get<2>(buf_info[0]);
+    if (!async_read_in_progress) {
+      ROCKSDB_GTEST_SKIP("Async IO not available (sync fallback used)");
+      return;
+    }
+  }
+
+  // Set up SyncPoint to inject Poll error
+  SyncPoint::GetInstance()->SetCallBack(
+      "FilePrefetchBuffer::PollIfNeeded:IOStatus", [&](void* arg) {
+        IOStatus* io_s = static_cast<IOStatus*>(arg);
+        *io_s = IOStatus::IOError("Injected Poll error for testing");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // TryReadFromCache will call PollIfNeeded to complete the async read
+  IOOptions io_opts;
+  io_opts.rate_limiter_priority = Env::IOPriority::IO_LOW;
+  Status read_status;
+  bool found =
+      fpb.TryReadFromCache(io_opts, r.get(), 0, 4096, &result, &read_status);
+
+  // When PollIfNeeded fails:
+  // 1. PrefetchInternal returns the error status
+  // 2. TryReadFromCacheUntracked sets *status to the error and returns false
+  // Therefore: found should be false, and read_status should contain the error
+  ASSERT_FALSE(found) << "Expected TryReadFromCache to return false on Poll "
+                         "error, but it returned true";
+  ASSERT_TRUE(read_status.IsIOError())
+      << "Expected IOError status, got: " << read_status.ToString();
+  ASSERT_TRUE(read_status.ToString().find("Injected Poll error") !=
+              std::string::npos)
+      << "Expected error message to contain 'Injected Poll error', got: "
+      << read_status.ToString();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(FilePrefetchBufferTest, ReadAsyncSyncFallbackOnNotSupported) {
+  std::string fname = "read-async-sync-fallback";
+  Random rand(0);
+  std::string content = rand.RandomString(32768);
+  Write(fname, content);
+
+  FileOptions opts;
+  std::unique_ptr<RandomAccessFileReader> r;
+  Read(fname, opts, &r);
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadAsync:InjectStatus", [](void* arg) {
+        *static_cast<IOStatus*>(arg) = IOStatus::NotSupported();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ReadaheadParams readahead_params;
+  readahead_params.initial_readahead_size = 16384;
+  readahead_params.max_readahead_size = 16384;
+  readahead_params.num_buffers = 2;
+
+  FilePrefetchBuffer fpb(readahead_params, /*enable=*/true,
+                         /*track_min_offset=*/false, fs());
+
+  Slice result;
+  Status s;
+  ASSERT_TRUE(fpb.TryReadFromCache(IOOptions(), r.get(), 0, 4096, &result, &s));
+  ASSERT_OK(s);
+  ASSERT_EQ(result.size(), 4096);
+  ASSERT_EQ(memcmp(result.data(), content.data(), 4096), 0);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 class FSBufferPrefetchTest
@@ -3455,7 +4001,11 @@ class FSBufferPrefetchTest
     stats_ = CreateDBStatistics();
   }
 
-  void TearDown() override { EXPECT_OK(DestroyDir(env_, test_dir_)); }
+  void TearDown() override {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    EXPECT_OK(DestroyDir(env_, test_dir_));
+  }
 
   void Write(const std::string& fname, const std::string& content) {
     std::unique_ptr<FSWritableFile> f;
@@ -3542,6 +4092,9 @@ TEST_P(FSBufferPrefetchTest, FSBufferPrefetchStatsInternals) {
       fpb.TryReadFromCache(IOOptions(), r.get(), 0 /* offset */, 4096 /* n */,
                            &result, &s, for_compaction);
   // Platforms that don't have IO uring may not support async IO.
+  // With the ReadAsync sync fallback, s will be OK even when async IO is
+  // unavailable -- detect by checking if the second buffer has an async read
+  // in progress.
   if (use_async_prefetch && s.IsNotSupported()) {
     return;
   }
@@ -3555,6 +4108,14 @@ TEST_P(FSBufferPrefetchTest, FSBufferPrefetchStatsInternals) {
   fpb.TEST_GetOverlapBufferOffsetandSize(overlap_buffer_info);
   fpb.TEST_GetBufferOffsetandSize(buffer_info);
   if (use_async_prefetch) {
+    bool async_read_in_progress = std::get<2>(buffer_info[1]);
+    if (!async_read_in_progress) {
+      // Async IO was requested but not available (e.g., no io_uring).
+      // ReadAsync fell back to sync read. Skip async-specific assertions.
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      return;
+    }
     // Cut the readahead of 8192 in half.
     // Overlap buffer is not used
     ASSERT_EQ(overlap_buffer_info.first, 0);
@@ -3747,6 +4308,14 @@ TEST_P(FSBufferPrefetchTest, FSBufferPrefetchUnalignedReads) {
   fpb.TEST_GetOverlapBufferOffsetandSize(overlap_buffer_info);
   fpb.TEST_GetBufferOffsetandSize(buffer_info);
   if (use_async_prefetch) {
+    bool async_read_in_progress = std::get<2>(buffer_info[1]);
+    if (!async_read_in_progress) {
+      // Async IO was requested but not available (e.g., no io_uring).
+      // ReadAsync fell back to sync read. Skip async-specific assertions.
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      return;
+    }
     // Overlap buffer is not used
     ASSERT_EQ(overlap_buffer_info.first, 0);
     ASSERT_EQ(overlap_buffer_info.second, 0);

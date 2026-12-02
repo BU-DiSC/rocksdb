@@ -109,6 +109,17 @@ class SkipListRep : public MemTableRep {
     return status;
   }
 
+  Status MultiGet(size_t num_keys, const char* const* keys,
+                  void** callback_args,
+                  bool (*callback_func)(void* arg, const char* entry),
+                  bool allow_data_in_errors, bool detect_key_out_of_order,
+                  const std::function<Status(const char*, bool)>&
+                      key_validation_callback) override {
+    return skip_list_.MultiGet(num_keys, keys, callback_args, callback_func,
+                               allow_data_in_errors, detect_key_out_of_order,
+                               key_validation_callback);
+  }
+
   uint64_t ApproximateNumEntries(const Slice& start_ikey,
                                  const Slice& end_ikey) override {
     return skip_list_.ApproximateNumEntries(start_ikey, end_ikey);
@@ -138,7 +149,8 @@ class SkipListRep : public MemTableRep {
         static_cast<uint64_t>(std::sqrt(1.0 * num_entries))) {
       Random* rnd = Random::GetTLSInstance();
       iter.SeekToFirst();
-      uint64_t counter = 0, num_samples_left = target_sample_size;
+      uint64_t counter = 0;
+      uint64_t num_samples_left = target_sample_size;
       for (; iter.Valid() && (num_samples_left > 0); iter.Next(), counter++) {
         // Add entry to sample set with probability
         // num_samples_left/(num_entries - counter).

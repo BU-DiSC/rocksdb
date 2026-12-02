@@ -3,13 +3,42 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/random.h"
 
 #ifdef ROCKSDB_LIB_IO_POSIX
 #include "env/io_posix.h"
+#include "rocksdb/file_system.h"
+
+#if USE_COROUTINES && FOLLY_HAS_LIBURING
+#include "folly/executors/IOThreadPoolExecutor.h"
+#endif  // USE_COROUTINES && FOLLY_HAS_LIBURING
 
 namespace ROCKSDB_NAMESPACE {
+
+#if USE_COROUTINES && FOLLY_HAS_LIBURING
+class PosixFileSystemTest : public testing::Test {};
+
+TEST_F(PosixFileSystemTest, OnlyIncreasesReadIOExecutor) {
+  auto fs = FileSystem::Default();
+  fs->SetReadIOExecutorThreads(1);
+  auto* read_executor = fs->GetReadExecutor();
+  if (read_executor == nullptr) {
+    return;
+  }
+  auto* thread_pool = dynamic_cast<folly::IOThreadPoolExecutor*>(read_executor);
+  ASSERT_NE(thread_pool, nullptr);
+  const size_t original_threads = thread_pool->numThreads();
+
+  fs->SetReadIOExecutorThreads(static_cast<int>(original_threads + 1));
+  EXPECT_EQ(thread_pool->numThreads(), original_threads + 1);
+
+  fs->SetReadIOExecutorThreads(static_cast<int>(original_threads));
+  EXPECT_EQ(thread_pool->numThreads(), original_threads + 1);
+}
+
+#endif  // USE_COROUTINES && FOLLY_HAS_LIBURING
 
 #ifdef OS_LINUX
 class LogicalBlockSizeCacheTest : public testing::Test {};
@@ -173,6 +202,47 @@ TEST_F(PosixWritableFileTest, SeekAfterExtend) {
   ASSERT_EQ(size, 16384);
   ASSERT_OK(fs->DeleteFile(path, IOOptions(), nullptr));
 }
+
+#ifdef OS_LINUX
+class PosixDirectoryTest : public testing::Test {};
+
+TEST_F(PosixDirectoryTest, BtrfsFsyncFailedOpenDoesNotCloseInvalidFd) {
+  // When FsyncWithDirOptions is called with kFileRenamed on a btrfs filesystem
+  // and open() fails, close(-1) should not be called. Without the fix,
+  // close(-1) is called which is POSIX undefined behavior and overwrites the
+  // meaningful open error with a misleading "While closing file after fsync".
+  std::shared_ptr<FileSystem> fs = FileSystem::Default();
+  std::string dir_path =
+      test::PerThreadDBPath("PosixDirectoryTest_BtrfsFsyncFailedOpen");
+  ASSERT_OK(fs->CreateDirIfMissing(dir_path, IOOptions(), nullptr));
+
+  std::unique_ptr<FSDirectory> dir;
+  ASSERT_OK(fs->NewDirectory(dir_path, IOOptions(), &dir, nullptr));
+
+  // Force the btrfs code path via sync point
+  SyncPoint::GetInstance()->SetCallBack(
+      "PosixDirectory::FsyncWithDirOptions:ForceBtrfs",
+      [](void* arg) { *static_cast<bool*>(arg) = true; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Call FsyncWithDirOptions with a non-existent file for rename sync.
+  // open() will fail since the file doesn't exist.
+  DirFsyncOptions opts(std::string(dir_path + "/nonexistent_file"));
+  IOStatus s = dir->FsyncWithDirOptions(IOOptions(), nullptr, opts);
+
+  // Should get an error about open failing, NOT about closing
+  ASSERT_TRUE(s.IsIOError());
+  // The error message should mention "open", not "closing"
+  ASSERT_TRUE(s.ToString().find("open") != std::string::npos);
+  ASSERT_TRUE(s.ToString().find("closing") == std::string::npos);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(dir->Close(IOOptions(), nullptr));
+  ASSERT_OK(fs->DeleteDir(dir_path, IOOptions(), nullptr));
+}
+#endif
 
 }  // namespace ROCKSDB_NAMESPACE
 #endif
